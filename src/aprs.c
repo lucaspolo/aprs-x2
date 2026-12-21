@@ -1,12 +1,13 @@
-/* Open-UV5R-Mini: APRS (ENABLE_APP_APRS, Sean asked 2026-11-27): MENU -> APPS -> APRS.
+/* APRS X2: the APRS app 1.6 of UV-5R-Mini-Apps (github.com/MegaTheLEGEND/UV-5R-Mini-Apps, its LICENSE.md) with a receiver of
+ * its own, aprs_rx.c. An app of another name, so that both can be installed and compared.
  *
  * While open, the selected side listens on the APRS frequency (`REGION` setting, or the radio's REGION item when
  * AUTO: 144.390 MHz US, 144.800 EU/UK, 145.175 AU; presets for NZ, AR/UY, BR, JP, CN, KR and TH; or a typed FREQ);
  * the VFO is put back when it closes, and nothing is saved meanwhile (APP_HoldSaves).
  *
- *   Receive   through the BK4819's FSK modem (radio/fskrx.c, experimental, not tried on a radio yet). Heard
- *             stations are listed newest first: call, kind, distance (when both positions are known). The line under
- *             the title shows how far the receiver gets: sync words found, good frames, bad checksums.
+ *   Receive   through the BK4819's FSK modem, decoded by the app (aprs_rx.c). Heard stations are listed newest first: call,
+ *             kind, distance (when both positions are known). At the right of the line under the title: good packets /
+ *             transmissions recognised.
  *   Send      1 sends our position report now (radio/aprs.c, Bell 202 1200/2200 from the BK4819's tone generator,
  *             keyed by the app with RADIO_TxTone(17, false) + REG_71/72 to avoid the NRFB 1.0.26 TxMonitor REG_48
  *             bug), through the normal transmit checks (TX lock: only where the radio may transmit). With BEACON set,
@@ -17,7 +18,8 @@
  *             typed to something else. The frequency is kept in the app's own flash.
  *             The rows: FREQ, REGION, call sign (keypad letters, ui/textentry.h: 2 = A B C 2 ..., F numbers), SSID,
  *             icon, latitude and longitude (typed DDMM.m, * flips N/S or E/W), the beacon time and the receive mode
- *             (1200/2200 Bell 202 or 1200/2400 FFSK). Kept with the radio's settings.
+ *             (aprs_rx.h; X2 is the app's own receiver, the others the firmware's). Kept with the
+ *             radio's settings; the receive mode in the app's own flash.
  *
  *   Messages  2 : who to, the text, SEND, and the last messages to us. One to us opens by itself (unless something is being
  *             typed or set), MENU answers it. Numbered messages to us are acknowledged; ours carry a number, and the
@@ -42,7 +44,7 @@
 #include "driver/st7735s.h"
 #include "radio/aprs.h"
 #include "radio/ax25.h"
-#include "radio/fskrx.h"
+#include "aprs_rx.h"
 #include "radio/radio.h"
 #include "radio/txlock.h"
 #include "ui/helper.h"
@@ -64,11 +66,12 @@ typedef struct {
 
 enum { V_LIST, V_DETAIL, V_MSG, V_READ, V_TYPE, V_SET, V_EDIT };   /* V_TYPE: a field of V_MSG */
 enum { S_FREQ, S_REGION, S_CALL, S_SSID, S_ICON, S_LAT, S_LON, S_BEACON, S_MODE, S_N };
-#define FREQ_KEY   0x46525031u          /* the tag of the kept frequency */
+#define KEPT_KEY   0x58325331u
+typedef struct { uint32_t freq, mode; } Kept_t;   /* one record: the system keeps only the last key an app saves */
 
 /* Standard 2 m APRS frequencies. AUTO follows the radio's REGION item (US 144.390,
  * AU 145.175, else 144.800). US: North America; EU: Europe/UK/Africa/Middle East;
- * AR: Argentina/Uruguay/Paraguay; JP: 1200 baud. Kept as the frequency in FREQ_KEY. */
+ * AR: Argentina/Uruguay/Paraguay; JP: 1200 baud. Kept as the frequency in Kept_t. */
 enum { R_AUTO, R_US, R_EU, R_AU, R_NZ, R_AR, R_BR, R_JP, R_CN, R_KR, R_TH, R_N };
 static const struct { const char *label; uint32_t freq; } REGIONS[R_N] = {
 	{ "AUTO",       0u },
@@ -85,13 +88,14 @@ static const struct { const char *label; uint32_t freq; } REGIONS[R_N] = {
 };
 
 static AprsConf_t s_c;
-static uint32_t   s_freq, s_freq_kept;   /* 10 Hz units, 0: the region's */
+static uint32_t   s_freq;                /* 10 Hz units, 0: the region's */
+static Kept_t     s_kept;
 static uint32_t   s_old_freq;            /* the FREQ before editing the REGION row */
 static uint8_t    s_old;                 /* a choice row's value before UP/DOWN, for EXIT */
 static Vfo_t      s_vfo_was;
 static Heard_t    s_heard[HEARD_N];
 static uint8_t    s_n, s_sel, s_view, s_row, s_mode;
-static bool       s_redraw;
+static bool       s_redraw, s_keyed;
 static uint8_t    s_drawn = 0xFF;        /* the view drawn last: another one needs the whole screen */
 static char       s_say[22];
 static uint16_t   s_say_ms, s_stat_ms;
@@ -242,7 +246,7 @@ static void title(void)
 	char f[12];
 
 	APPS_FormatMhz(f, aprs_freq());
-	UI_TitleBar(s_view >= V_SET ? "APRS SET" : s_view >= V_MSG ? "APRS MESSAGE" : "APRS", s_view >= V_MSG && s_view < V_SET ? "" : f);
+	UI_TitleBar(s_view >= V_SET ? "APRS SET" : s_view >= V_MSG ? "APRS MESSAGE" : "APRS X2", s_view >= V_MSG && s_view < V_SET ? "" : f);
 }
 
 /* The list: how many were heard, then a row each: call, what it sent, how far (or how long ago).
@@ -257,6 +261,19 @@ static void draw_list(void)
 		put(b, "LISTENING");
 	else
 		put(APPS_PutInt(b, s_n), s_n == 1u ? " STATION" : " STATIONS");
+	{
+		char v[12];
+		unsigned n = 0, at = 0;
+
+		put(APPS_PutInt(put(APPS_PutInt(v, (int)RX_Good()), "/"), (int)RX_Seen()), "");
+		while (v[n])
+			n++;
+		while (b[at])
+			at++;
+		while (at < 20u - n)
+			b[at++] = ' ';
+		put(b + 20u - n, v);
+	}
 	UI_PrintPadded(b, 4, 16, COLOR_RX, COLOR_BG, 20);
 	ST7735S_FillRect(0, 27, LCD_WIDTH, 1, COLOR_FAINT);
 	for (unsigned r = 0; r < HEARD_N; r++) {
@@ -295,7 +312,18 @@ static void draw_list(void)
 		put(APPS_PutInt(put(b, "2: "), (int)unread()), " NEW MESSAGE");
 		bottom(b);
 	} else {
+		char v[12];
+		unsigned n = 0, at = 0;
+
+		put(APPS_PutInt(v, (int)RADIO_Rssi() / 2 - 160), " DBM");
 		APRS_CallText(b, &s_c);
+		while (v[n])
+			n++;
+		while (b[at])
+			at++;
+		while (at < 21u - n)
+			b[at++] = ' ';
+		put(b + 21u - n, v);
 		bottom(b);
 	}
 }
@@ -420,7 +448,7 @@ static void draw_read(void)
 	bottom("MENU ANSWER EXIT BACK");
 }
 
-static const char *const MODE_NAME[2] = { "1200/2200", "1200/2400" };
+static const char *const MODE_NAME[RX_PROFILES] = { "1200/2200 X2", "1200/2400 X2", "1200/2200", "1200/2400" };
 static const char *const EVERY_NAME[4] = { "OFF", "10 MIN", "20 MIN", "30 MIN" };
 
 static void set_value(char *o, unsigned row)
@@ -640,7 +668,7 @@ static bool tx_frame(const uint8_t *f, unsigned n, const char *done)
 	uint8_t  pid = gVfo.ptt_id;
 	bool ok;
 
-	FSKRX_Stop();
+	RX_Stop();
 	gVfo.tx_tone = 0;
 	gVfo.ptt_id = 0;
 	ok = RADIO_StartTx();
@@ -652,7 +680,7 @@ static bool tx_frame(const uint8_t *f, unsigned n, const char *done)
 	}
 	gVfo.tx_tone = tone;
 	gVfo.ptt_id = pid;
-	FSKRX_Start(s_mode);
+	RX_Start(s_mode);
 	if (!ok) {
 		const char *why = RADIO_TxRefusal();
 		if (done)
@@ -915,24 +943,33 @@ static void vm_end(void)
 {
 	if (!s_vmode)
 		return;
-	FSKRX_Stop();
+	RX_Stop();
 	RADIO_Apply();
 	s_vmode = false;
 }
 
 static void vm_tick(bool run)
 {
-	const uint8_t *f;
-	unsigned n;
-
 	if (!run) {
 		vm_end();
 		return;
 	}
-	if ((n = FSKRX_Poll(&f)) != 0)
-		heard(f, n);
+	RX_Tick();
 	timers(true);
 	vm_regs();                           /* one register read a tick */
+}
+
+static void load_kept(void)
+{
+	const StorageFeature_t *st = store();
+	Kept_t k;
+
+	if (st && st->load(KEPT_KEY, &k, sizeof k) == sizeof k && k.mode < RX_PROFILES) {
+		s_freq = k.freq;
+		s_mode = (uint8_t)k.mode;
+	}
+	s_kept.freq = s_freq;
+	s_kept.mode = s_mode;
 }
 
 /* the settings, the receiver and the timers: as the app (fresh = the beacon timer from the start) or as a mode */
@@ -945,12 +982,14 @@ static void start(bool fresh)
 	if (fresh || !s_beacon_ms || s_beacon_ms > every_ms())
 		s_beacon_ms = every_ms();        /* as a mode: kept while it stops and starts again */
 	s_last = gAppsUptimeMs;
-	FSKRX_Start(s_mode);
+	RX_Open(heard);
+	RX_Start(s_mode);
 }
 
 static void vm_start(void)
 {
 	vm_regs();
+	load_kept();
 	start(false);
 	s_vmode = true;
 }
@@ -979,8 +1018,8 @@ static uint8_t choice(int by)
 	}
 	default:
 		if (by) {
-			s_mode ^= 1u;
-			FSKRX_Start(s_mode);
+			s_mode = (uint8_t)((s_mode + (int)RX_PROFILES + by) % (int)RX_PROFILES);
+			RX_Start(s_mode);
 		}
 		return s_mode;
 	}
@@ -1078,8 +1117,10 @@ static void edit_key(KEY_Code_t k)
 				s_c.every = s_old;
 			else if (s_row == S_REGION)
 				s_freq = s_old_freq;
-			else if (s_mode != s_old)
-				(void)choice(1);
+			else if (s_mode != s_old) {
+				s_mode = s_old;
+				RX_Start(s_mode);
+			}
 			s_view = V_SET;
 		}
 	} else if (s_row == S_CALL) {
@@ -1106,166 +1147,6 @@ static void edit_key(KEY_Code_t k)
 	s_redraw = true;
 }
 
-/* ------------------------------------------------------------------ the cable monitor (debug builds) */
-#if DEBUGGING
-static char *ph(char *o, uint32_t v, unsigned d)
-{
-	for (unsigned k = d; k; k--) {
-		unsigned x = v >> (4u * (k - 1u)) & 15u;
-		*o++ = (char)(x < 10u ? '0' + x : 'A' + x - 10u);
-	}
-	*o = 0;
-	return o;
-}
-
-static bool mword(const char **s, const char *w)
-{
-	const char *p = *s;
-	while (*w)
-		if (*p++ != *w++)
-			return false;
-	if (*p && *p != ' ')
-		return false;
-	while (*p == ' ')
-		p++;
-	*s = p;
-	return true;
-}
-
-static uint32_t mhex(const char **s)
-{
-	uint32_t v = 0;
-	const char *p = *s;
-	for (;; p++) {
-		char c = *p;
-		if (c >= '0' && c <= '9') v = v << 4 | (uint32_t)(c - '0');
-		else if (c >= 'A' && c <= 'F') v = v << 4 | (uint32_t)(c - 'A' + 10);
-		else if (c >= 'a' && c <= 'f') v = v << 4 | (uint32_t)(c - 'a' + 10);
-		else break;
-	}
-	while (*p == ' ')
-		p++;
-	*s = p;
-	return v;
-}
-
-static bool mon(const char *a)
-{
-	char b[120], *o;
-	const FskRxStat_t *st = FSKRX_Stat();
-
-	if (mword(&a, "stat")) {
-		o = put(b, "@syncs ");
-		o = APPS_PutInt(o, st->syncs);
-		o = put(o, " done ");
-		o = APPS_PutInt(o, st->done);
-		o = put(o, " words ");
-		o = APPS_PutInt(o, st->words);
-		o = put(o, " frames ");
-		o = APPS_PutInt(o, st->frames);
-		o = put(o, " bad ");
-		o = APPS_PutInt(o, st->bad);
-		o = put(o, " mode ");
-		o = APPS_PutInt(o, st->mode);
-		o = put(o, " order ");
-		o = APPS_PutInt(o, st->order == 0xFF ? -1 : st->order);
-		o = put(o, FSKRX_Inverted() ? " sync 0101" : " sync FEFE");
-		MON_Line(b);
-		o = put(b, "@regs");
-		{
-			static const uint8_t R[] = { 0x02, 0x0C, 0x3F, 0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x70, 0x72 };
-			for (unsigned i = 0; i < sizeof R; i++) {
-				*o++ = ' ';
-				o = ph(o, R[i], 2);
-				*o++ = '=';
-				o = ph(o, BK4819_ReadRegister(R[i]), 4);
-			}
-		}
-		MON_Line(b);
-		return true;
-	}
-	if (mword(&a, "raw")) {
-		uint16_t w[FSKRX_RAW];           /* not static: the debug build's module RAM is full */
-		unsigned n = FSKRX_Raw(w);
-		for (unsigned i = 0; i < n; ) {
-			o = put(b, "@");
-			for (unsigned k = 0; k < 16u && i < n; k++, i++) {
-				o = ph(o, w[i], 4);
-				*o++ = ' ';
-			}
-			*o = 0;
-			MON_Line(b);
-		}
-		return true;
-	}
-	if (mword(&a, "mode")) {
-		s_mode = (uint8_t)(mhex(&a) & 1u);
-		FSKRX_Start(s_mode);
-		s_redraw = true;
-		return true;
-	}
-	if (mword(&a, "sync")) {             /* sync HHHH LLLL, or sync 0 0 = the flags, taking turns */
-		uint16_t hi = (uint16_t)mhex(&a);
-		FSKRX_SetSync(hi, (uint16_t)mhex(&a));
-		return true;
-	}
-	if (mword(&a, "restart")) {
-		FSKRX_Start(s_mode);
-		return true;
-	}
-	if (mword(&a, "beacon")) {
-		send_beacon();
-		MON_Line(s_say);
-		return true;
-	}
-	if (mword(&a, "conf")) {
-		o = put(b, "@call ");
-		o = APRS_CallText(o, &s_c);
-		o = put(o, " lat ");
-		o = APRS_LatText(o, s_c.lat);
-		o = put(o, " lon ");
-		o = APRS_LonText(o, s_c.lon);
-		o = put(o, " icon ");
-		o = put(o, APRS_IconName(s_c.icon));
-		o = put(o, " every ");
-		APPS_PutInt(o, s_c.every * 10);
-		MON_Line(b);
-		return true;
-	}
-	if (mword(&a, "heard")) {            /* heard <tnc2 text>: as if received (tests the list without a signal) */
-		uint8_t f[AX25_MAX_FRAME];
-		char src[10], dst[8], *p = src;
-		const char *t = a, *info;
-		unsigned n;
-		while (*t && *t != '>' && p < src + 9)
-			*p++ = *t++;
-		*p = 0;
-		if (*t++ != '>')
-			return false;
-		for (p = dst; *t && *t != ':' && *t != ',' && p < dst + 7; )
-			*p++ = *t++;
-		*p = 0;
-		for (info = t; *info && *info != ':'; info++)
-			;
-		if (!*info)
-			return false;
-		info++;
-		{
-			unsigned il = 0;
-			while (info[il])
-				il++;
-			n = AX25_BuildUi(f, sizeof f, dst, src, "", (const uint8_t *)info, il);
-		}
-		if (!n)
-			return false;
-		heard(f, n - 2u);
-		return true;
-	}
-	MON_Line("@app: stat raw mode N sync HHHH LLLL restart beacon conf heard TNC2");
-	return mword(&a, "help");
-}
-#endif
-
 /* ------------------------------------------------------------------ the app */
 static void enter(void)
 {
@@ -1273,15 +1154,9 @@ static void enter(void)
 		vm_start();
 		return;
 	}
-	{
-		const StorageFeature_t *st = store();
-		uint32_t f = 0;
-
-		s_freq = st && st->load(FREQ_KEY, &f, sizeof f) == sizeof f ? f : 0;
-		s_freq_kept = s_freq;
-	}
 	s_vfo_was = gVfo;
 	APP_HoldSaves(true);
+	load_kept();
 	gVfo.freq = aprs_freq();
 	gVfo.tx_freq = 0;
 	gVfo.rx_only = false;
@@ -1291,8 +1166,8 @@ static void enter(void)
 	gVfo.ptt_id = 0;
 	RADIO_Apply();
 	start(true);
-#if DEBUGGING
-	gMonApp = mon;
+#if MON_ENABLE
+	gMonApp = RX_Monitor;
 #endif
 	s_view = V_LIST;
 	s_sel = 0;
@@ -1310,8 +1185,8 @@ static void leave(void)
 			vm_end();
 		return;
 	}
-	FSKRX_Stop();
-#if DEBUGGING
+	RX_Stop();
+#if MON_ENABLE
 	gMonApp = 0;
 #endif
 	gVfo = s_vfo_was;
@@ -1319,12 +1194,16 @@ static void leave(void)
 	APP_HoldSaves(false);
 	APRS_Pack(&s_c, p);
 	APP_SetAprsConf(p);
-	if (s_freq != s_freq_kept && store())
-		(void)store()->save(FREQ_KEY, &s_freq, sizeof s_freq);
+	if ((s_freq != s_kept.freq || s_mode != s_kept.mode) && store()) {
+		s_kept.freq = s_freq;
+		s_kept.mode = s_mode;
+		(void)store()->save(KEPT_KEY, &s_kept, sizeof s_kept);
+	}
 }
 
 static AppsResult_t key(KEY_Code_t k)
 {
+	s_keyed = true;
 	if (s_view == V_EDIT) {
 		edit_key(k);
 		return APPS_STAY;
@@ -1376,8 +1255,9 @@ static AppsResult_t key(KEY_Code_t k)
 			s_view = V_LIST;
 			if (gVfo.freq != aprs_freq()) {
 				gVfo.freq = aprs_freq();
+				RX_Stop();
 				RADIO_Apply();
-				FSKRX_Start(s_mode);
+				RX_Start(s_mode);
 			}
 		} else if (k == KEY_ACT_UP)
 			s_row = (uint8_t)((s_row + S_N - 1u) % S_N);
@@ -1420,9 +1300,9 @@ static AppsResult_t key(KEY_Code_t k)
 	} else if (k == KEY_1)
 		send_beacon();
 	else if (k == KEY_0) {
-		s_mode ^= 1u;
-		FSKRX_Start(s_mode);
-		say(s_mode ? "RX 1200/2400" : "RX 1200/2200");
+		s_mode = (uint8_t)((s_mode + 1u) % RX_PROFILES);
+		RX_Start(s_mode);
+		say(MODE_NAME[s_mode]);
 	}
 	s_redraw = true;
 	return APPS_STAY;
@@ -1430,22 +1310,7 @@ static AppsResult_t key(KEY_Code_t k)
 
 static AppsResult_t tick(bool full)
 {
-	const uint8_t *f;
-	unsigned n = FSKRX_Poll(&f);
-
-	if (n)
-		heard(f, n);
-#if DEBUGGING
-	{
-		static uint16_t syn;
-		if (FSKRX_Stat()->syncs != syn) {
-			char b[12];
-			syn = FSKRX_Stat()->syncs;
-			APPS_PutInt(b, syn);
-			MON_Event("fsk sync", b);
-		}
-	}
-#endif
+	RX_Tick();
 	if (s_say_ms && (s_say_ms = s_say_ms > APP_TICK_MS ? (uint16_t)(s_say_ms - APP_TICK_MS) : 0) == 0)
 		s_redraw = true;
 	if ((s_stat_ms = (uint16_t)(s_stat_ms + APP_TICK_MS)) >= 1000u) {   /* counts and ages */
@@ -1454,7 +1319,8 @@ static AppsResult_t tick(bool full)
 			s_redraw = true;
 	}
 	timers(s_view == V_LIST);
-	if (full || s_redraw || s_drawn != s_view) {
+	if (full || ((s_redraw || s_drawn != s_view) && (s_keyed || !RX_Busy()))) {
+		s_keyed = false;
 		draw(full || (s_drawn != s_view && s_view <= V_DETAIL) || (s_drawn >= V_SET) != (s_view >= V_SET) || (s_drawn >= V_MSG) != (s_view >= V_MSG));   /* the title */
 		s_drawn = s_view;
 		s_redraw = false;
@@ -1462,5 +1328,5 @@ static AppsResult_t tick(bool full)
 	return APPS_STAY;
 }
 
-USER_APP_FULL("APRS", enter, key, tick, leave, false, false,
-	"UP/DN  PICK\nMENU  DETAILS\n1  SEND BEACON\n2  MESSAGES\n*  SETTINGS\n0  RX MODE\nEXIT  LEAVE\nIN SETTINGS:\nMENU  PICK OR KEEP\nUP/DN  CHANGE\n*  N/S OR E/W", 0);
+USER_APP_RX("APRS X2", enter, key, tick, leave,
+	"UP/DN  PICK\nMENU  DETAILS\n1  SEND BEACON\n2  MESSAGES\n*  SETTINGS\n0  RX MODE\n3/5 = GOOD/HEARD\nEXIT  LEAVE\nIN SETTINGS:\nMENU  PICK OR KEEP\nUP/DN  CHANGE\n*  N/S OR E/W");

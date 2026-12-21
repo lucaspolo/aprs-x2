@@ -1,17 +1,16 @@
 {
-  "name": "APRS",
-  "title": "APRS",
-  "version": "1.6",
+  "name": "APRS X2",
+  "title": "APRS X2",
+  "version": "1.2",
   "category": "Digital",
-  "description": "Sends your position, lists the stations it hears, and sends and reads messages. Or set MODULATION to APRS: the main screen then shows each station it hears, takes messages and sends your beacon.",
-  "system": "1.0.22",
-  "id": 6,
+  "description": "The APRS app 1.6 with a receiver of its own: two samples a bit, both decoded, one wrong bit mended. Method by @jpontius (KD8IAY), 1200/2400 filters by @mjrsnyder. From github.com/MegaTheLEGEND/UV-5R-Mini-Apps.",
+  "system": "1.0.26",
   "sources": [
     "aprs.c",
-    "aprs_pkt.c"
+    "aprs_pkt.c",
+    "aprs_rx.c",
+    "aprs_rx.h"
   ],
-  "news": "1.6: region presets, NRFB AFSK TX fix, RX 1200/2200 label.",
   "warning": "Experimental.",
-  "needs": "APP_Background",
-  "picture": "aprs.png"
+  "needs": "APP_Background"
 }
