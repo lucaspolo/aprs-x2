@@ -22,11 +22,16 @@ Ele tem outro nome, então pode ficar instalado junto com o original para compar
 
 Precisa do firmware 1.0.26, do cabo de programação e do Chrome ou Edge.
 
-1. Baixe o arquivo [`APRS-X2.app.txt`](APRS-X2.app.txt).
-2. Abra a [página Make](https://megathelegend.github.io/Open-UV5R-Mini/remote.html#make) e conecte o rádio.
-3. Clique em **Open files** e escolha o arquivo.
-4. Marque **I know what this app does**, clique em **Install** e aperte MENU no rádio.
-5. **Solte o cabo do rádio** antes de usar.
+1. Abra a [página Apps com o link deste repositório](https://megathelegend.github.io/Open-UV5R-Mini/remote.html?add=lucaspolo/aprs-x2#apps)
+   e conecte o rádio.
+2. Em **Apps from other people**, confira se o campo tem `lucaspolo/aprs-x2` e clique em **Add**.
+3. Marque **I understand** e clique em **Install** no cartão do APRS X2.
+4. **Solte o cabo do rádio** antes de usar.
+
+Quando sair uma versão nova, clique em **Sync** e depois em **Update** no mesmo lugar.
+
+Se preferir um arquivo, baixe o [`APRS-X2.app.txt`](APRS-X2.app.txt) e abra-o em **Open files** na
+[página Make](https://megathelegend.github.io/Open-UV5R-Mini/remote.html#make).
 
 ⚠️ O cabo conectado atrapalha a recepção. No rádio testado, o ruído em 145.570 MHz era de -71 dBm com o cabo e ficou abaixo de
 -100 dBm sem ele.
@@ -80,6 +85,9 @@ make test FIRMWARE=/outro/caminho/Open-UV5R-Mini
 | `src/aprs.c`, `src/aprs_pkt.c` | O app APRS 1.6, adaptado para usá-lo |
 | `test/` | O modelo do modem e a simulação |
 | `tools/pack.mjs` | Junta `src/` no arquivo de instalação |
+
+A cada mudança em `src/`, aumente `version` no `manifest.json` e rode `make pack`. Sem isso, o site não oferece a atualização a quem já
+instalou.
 
 O primeiro commit é o app original sem alterações. Compare com ele para ver tudo o que mudou.
 
