@@ -1,0 +1,99 @@
+# APRS X2
+
+App de APRS para o **Baofeng UV-5R Mini** com o firmware [Open-UV5R-Mini](https://github.com/MegaTheLEGEND/Open-UV5R-Mini).
+É o app APRS 1.6 do projeto [UV-5R-Mini-Apps](https://github.com/MegaTheLEGEND/UV-5R-Mini-Apps) com um receptor próprio, feito para
+decodificar os pacotes que o app original ouve, mas não mostra na tela.
+
+Ele tem outro nome, então pode ficar instalado junto com o original para comparar.
+
+> **Experimental.** Já decodificou pacotes no ar em um rádio com chip NRF, mas a taxa de acerto ainda foi pouco medida.
+> A transmissão usa o mesmo código do app original e só foi testada em emulador nesta versão.
+
+## O que muda
+
+- **Duas leituras por bit.** O modem do chip BK4819 não acompanha o ritmo dos bits, então uma leitura só cai muitas vezes na borda
+  entre dois bits. O app lê o dobro de vezes, decodifica as duas sequências e fica com a que passa na verificação (FCS).
+- **Correção de um bit errado**, aceita só se o resultado ainda parecer um pacote APRS.
+- **Quatro ordens de bits ao mesmo tempo**, porque a ordem em que o chip entrega os dados só foi medida em rádios NRFB.
+- **Recepção retomada na hora** depois que a tela é redesenhada.
+- **Contador** `bons/reconhecidos` no canto superior direito e nível do sinal em `DBM` no rodapé.
+
+## Instalar
+
+Precisa do firmware 1.0.26, do cabo de programação e do Chrome ou Edge.
+
+1. Baixe o arquivo [`APRS-X2.app.txt`](APRS-X2.app.txt).
+2. Abra a [página Make](https://megathelegend.github.io/Open-UV5R-Mini/remote.html#make) e conecte o rádio.
+3. Clique em **Open files** e escolha o arquivo.
+4. Marque **I know what this app does**, clique em **Install** e aperte MENU no rádio.
+5. **Solte o cabo do rádio** antes de usar.
+
+⚠️ O cabo conectado atrapalha a recepção. No rádio testado, o ruído em 145.570 MHz era de -71 dBm com o cabo e ficou abaixo de
+-100 dBm sem ele.
+
+## Usar
+
+1. Abra o **APRS X2** e aperte `*` para as configurações.
+2. Em `REGION`, escolha a sua região. No Brasil é `BR 145.570`. A frequência é guardada separada da do app original.
+3. O indicativo, a posição e o beacon são os mesmos do app original. Com `BEACON` ligado, o app **transmite**.
+
+A tecla `0` troca o modo de recepção e zera o contador:
+
+| Modo | O que é |
+| --- | --- |
+| `1200/2200 X2` | Padrão. Os tons do APRS, com o receptor deste app |
+| `1200/2400 X2` | Outro modo do modem, com os filtros de áudio do PR 103. O som fica quase mudo |
+| `1200/2200` e `1200/2400` | Os do firmware, iguais aos do app original |
+
+## Resultados até agora
+
+| Onde | Resultado |
+| --- | --- |
+| Rádio NRF, sem o cabo | 2 pacotes bons de 5 reconhecidos |
+| Simulação no PC, sinal limpo | 100 de 100 no `1200/2200 X2` |
+| Simulação no PC, 10 dB de sinal/ruído | 91 de 100 no `1200/2200 X2` |
+| Simulação, 30 minutos só de ruído | Nenhum pacote falso |
+
+A simulação é um modelo do modem, não o chip real. Se você testar no seu rádio, abra uma issue com o modelo (NRF ou NRFB), o modo e
+o contador.
+
+## Limitações
+
+- Com sinal muito fraco, a correção de bits pode, raramente, aceitar um pacote com caracteres trocados.
+- O modo `1200/2400 X2` ainda não foi testado no ar.
+
+## Desenvolver
+
+O [mise](https://mise.jdx.dev) instala a versão certa do Node. Também são necessários um compilador C e um clone do
+[Open-UV5R-Mini](https://github.com/MegaTheLEGEND/Open-UV5R-Mini) ao lado desta pasta, ou indicado em `FIRMWARE`.
+
+```bash
+mise install
+make test   # simula a recepção no PC
+make pack   # gera de novo o APRS-X2.app.txt a partir de src/
+make test FIRMWARE=/outro/caminho/Open-UV5R-Mini
+```
+
+| Arquivo | O que tem |
+| --- | --- |
+| `src/aprs_rx.c` | O receptor novo |
+| `src/aprs.c`, `src/aprs_pkt.c` | O app APRS 1.6, adaptado para usá-lo |
+| `test/` | O modelo do modem e a simulação |
+| `tools/pack.mjs` | Junta `src/` no arquivo de instalação |
+
+O primeiro commit é o app original sem alterações. Compare com ele para ver tudo o que mudou.
+
+## Créditos
+
+- **MegaTheLEGEND e colaboradores**: o app APRS original, do [UV-5R-Mini-Apps](https://github.com/MegaTheLEGEND/UV-5R-Mini-Apps),
+  e o firmware [Open-UV5R-Mini](https://github.com/MegaTheLEGEND/Open-UV5R-Mini).
+- **[@jpontius](https://github.com/jpontius) (KD8IAY)**: o método das duas leituras por bit, descrito na
+  [issue 164](https://github.com/MegaTheLEGEND/Open-UV5R-Mini/issues/164) e usado no
+  [TNC BLE](https://github.com/jpontius/uv5r-mini-apps).
+- **[@mjrsnyder](https://github.com/mjrsnyder)**: o modo e os filtros do `1200/2400 X2`, do
+  [PR 103](https://github.com/MegaTheLEGEND/Open-UV5R-Mini/pull/103).
+
+## Licença
+
+A mesma do projeto original: MIT com Commons Clause e condição de crédito. Você pode usar, alterar e compartilhar, mas não vender.
+Veja [LICENSE.md](LICENSE.md).
