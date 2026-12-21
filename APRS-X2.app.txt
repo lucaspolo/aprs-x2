@@ -1,0 +1,2213 @@
+//@file aprs.c
+/* APRS X2: the APRS app 1.6 of UV-5R-Mini-Apps (github.com/MegaTheLEGEND/UV-5R-Mini-Apps, its LICENSE.md) with a receiver of
+ * its own, aprs_rx.c. An app of another name, so that both can be installed and compared.
+ *
+ * While open, the selected side listens on the APRS frequency (`REGION` setting, or the radio's REGION item when
+ * AUTO: 144.390 MHz US, 144.800 EU/UK, 145.175 AU; presets for NZ, AR/UY, BR, JP, CN, KR and TH; or a typed FREQ);
+ * the VFO is put back when it closes, and nothing is saved meanwhile (APP_HoldSaves).
+ *
+ *   Receive   through the BK4819's FSK modem, decoded by the app (aprs_rx.c). Heard stations are listed newest first: call,
+ *             kind, distance (when both positions are known). At the right of the line under the title: good packets /
+ *             transmissions recognised.
+ *   Send      1 sends our position report now (radio/aprs.c, Bell 202 1200/2200 from the BK4819's tone generator,
+ *             keyed by the app with RADIO_TxTone(17, false) + REG_71/72 to avoid the NRFB 1.0.26 TxMonitor REG_48
+ *             bug), through the normal transmit checks (TX lock: only where the radio may transmit). With BEACON set,
+ *             it is also sent every 10, 20 or 30 minutes while the app is open.
+ *   Settings  * : MENU picks a row, UP/DOWN change it (call sign, position and frequency are typed), MENU keeps it,
+ *             EXIT puts it back. FREQ is typed in MHz (none: AUTO, the radio's region); REGION chooses AUTO or a
+ *             standard 2 m APRS frequency (US/CA, EU/UK, AU, NZ, AR/UY, BR, JP, CN, KR, TH), and CUSTOM when FREQ was
+ *             typed to something else. The frequency is kept in the app's own flash.
+ *             The rows: FREQ, REGION, call sign (keypad letters, ui/textentry.h: 2 = A B C 2 ..., F numbers), SSID,
+ *             icon, latitude and longitude (typed DDMM.m, * flips N/S or E/W), the beacon time and the receive mode
+ *             (aprs_rx.h; X2 is the app's own receiver, the others the firmware's). Kept with the
+ *             radio's settings; the receive mode in the app's own flash.
+ *
+ *   Messages  2 : who to, the text, SEND, and the last messages to us. One to us opens by itself (unless something is being
+ *             typed or set), MENU answers it. Numbered messages to us are acknowledged; ours carry a number, and the
+ *             screen says when the other station has it. Kept while the radio is on.
+ *
+ *   Mode      MODULATION can be APRS (as the data band of bigger radios): the main screen's side then decodes APRS on its
+ *             own frequency in the background, its sound off. A station heard shows on the main screen's bottom for 8 s
+ *             (call, distance and direction, or what it sent), a message to us with the envelope, and is acknowledged.
+ *             The timed beacon goes out from there too. The list and the messages are here when the app is opened.
+ *
+ * Timed beacons and acknowledgements wait until nobody else is on the channel (RADIO_Carrier).
+ *
+ * Keys on the list: UP/DOWN pick, MENU the station's details, 1 beacon, 2 messages, 0 the other receive mode, * settings,
+ * EXIT back. */
+#include "app/userapp.h"
+#define APP_MODE 1                       /* MODULATION: APRS (gAppMode) */
+#include "app/app.h"
+#include "app/appdata.h"
+#include "app/keys.h"
+#include "app/monitor.h"
+#include "driver/bk4819.h"
+#include "driver/st7735s.h"
+#include "radio/aprs.h"
+#include "radio/ax25.h"
+#include "aprs_rx.h"
+#include "radio/radio.h"
+#include "radio/txlock.h"
+#include "ui/helper.h"
+#include "ui/status.h"
+#include "ui/textentry.h"
+#include "ui/theme.h"
+
+#define HEARD_N      6u                  /* 8 until 1.3: apps have 1536 bytes of RAM */
+#define ROW_Y(r)     ((uint8_t)(26u + 11u * (r)))
+#define SAY_MS       2500u
+#define DUP_MS       30000u              /* the same packet again (digipeated) within this: counted, not listed */
+#define PRE_FLAGS    36u                 /* 240 ms of flags before the frame */
+
+typedef struct {
+	AprsHeard_t h;
+	uint32_t    t;                       /* gAppsUptimeMs when last heard */
+	uint8_t     count;
+} Heard_t;
+
+enum { V_LIST, V_DETAIL, V_MSG, V_READ, V_TYPE, V_SET, V_EDIT };   /* V_TYPE: a field of V_MSG */
+enum { S_FREQ, S_REGION, S_CALL, S_SSID, S_ICON, S_LAT, S_LON, S_BEACON, S_MODE, S_N };
+#define KEPT_KEY   0x58325331u
+typedef struct { uint32_t freq, mode; } Kept_t;   /* one record: the system keeps only the last key an app saves */
+
+/* Standard 2 m APRS frequencies. AUTO follows the radio's REGION item (US 144.390,
+ * AU 145.175, else 144.800). US: North America; EU: Europe/UK/Africa/Middle East;
+ * AR: Argentina/Uruguay/Paraguay; JP: 1200 baud. Kept as the frequency in Kept_t. */
+enum { R_AUTO, R_US, R_EU, R_AU, R_NZ, R_AR, R_BR, R_JP, R_CN, R_KR, R_TH, R_N };
+static const struct { const char *label; uint32_t freq; } REGIONS[R_N] = {
+	{ "AUTO",       0u },
+	{ "US 144.390", 14439000u },
+	{ "EU 144.800", 14480000u },
+	{ "AU 145.175", 14517500u },
+	{ "NZ 144.575", 14457500u },
+	{ "AR 144.930", 14493000u },
+	{ "BR 145.570", 14557000u },
+	{ "JP 144.660", 14466000u },
+	{ "CN 144.640", 14464000u },
+	{ "KR 144.620", 14462000u },
+	{ "TH 145.525", 14552500u },
+};
+
+static AprsConf_t s_c;
+static uint32_t   s_freq;                /* 10 Hz units, 0: the region's */
+static Kept_t     s_kept;
+static uint32_t   s_old_freq;            /* the FREQ before editing the REGION row */
+static uint8_t    s_old;                 /* a choice row's value before UP/DOWN, for EXIT */
+static Vfo_t      s_vfo_was;
+static Heard_t    s_heard[HEARD_N];
+static uint8_t    s_n, s_sel, s_view, s_row, s_mode;
+static bool       s_redraw, s_keyed;
+static uint8_t    s_drawn = 0xFF;        /* the view drawn last: another one needs the whole screen */
+static char       s_say[22];
+static uint16_t   s_say_ms, s_stat_ms;
+static uint32_t   s_beacon_ms;           /* until the next timed beacon */
+static uint32_t s_last;                  /* gAppsUptimeMs when the timers last ran */
+static bool     s_vmode;                 /* running as the main screen's mode (gAppMode) */
+/* editing a text row */
+static char       s_ed[8];
+static uint8_t    s_ed_n;
+static bool       s_ed_neg;
+static TextEntry_t s_te;                 /* the call sign being typed, or a message */
+
+/* messages (as TA1JS's UV-K5 firmware does them): one being written, the last ones to us */
+#define INBOX_N  2u
+#define TEXT_N   40u
+#define ACK_MS   700u                    /* the other station's receiver needs a moment after its own transmission */
+typedef struct {
+	char     from[10], text[68], seq[6];
+	uint32_t t;
+	bool     read;
+} Msg_t;
+static Msg_t    s_in[INBOX_N];           /* newest first */
+static uint8_t  s_in_n, s_read, s_mrow;  /* the one shown; the row: 0 TO, 1 TEXT, 2 SEND, then the messages */
+static char     s_to[10], s_text[TEXT_N + 1u], s_typed[TEXT_N + 1u];
+static uint8_t  s_m_seq, s_m_acked;      /* the number of the message sent; 0 not sent, 1 sent, 2 acknowledged, 3 rejected */
+static bool     s_m_new = true;          /* changed since it was sent */
+static char     s_ack_to[10], s_ack_seq[6];
+static uint16_t s_ack_ms;                /* until an acknowledgement goes out; 0 = none waits */
+
+static uint8_t region_of_freq(void)       /* R_AUTO, a REGIONS index, or 0xFF custom */
+{
+	if (!s_freq)
+		return R_AUTO;
+	for (unsigned i = 1; i < R_N; i++)
+		if (REGIONS[i].freq == s_freq)
+			return (uint8_t)i;
+	return 0xFFu;
+}
+
+static uint32_t aprs_freq(void)          /* 10 Hz units */
+{
+	if (s_freq)
+		return s_freq;
+	switch (TXLOCK_Region()) {
+	case REGION_US: return 14439000u;
+	case REGION_AU: return 14517500u;
+	default:        return 14480000u;
+	}
+}
+
+static const StorageFeature_t *store(void)
+{
+	const StorageFeature_t *st = (const StorageFeature_t *)SYS_Feature(SYS_FEATURE_STORE, APPDATA_FEATURE_REV);
+
+	return st && st->size >= sizeof *st ? st : 0;
+}
+
+static bool miles(void)
+{
+	uint8_t r = region_of_freq();
+
+	if (r == 0xFFu)                      /* a typed frequency: the radio's region decides */
+		return TXLOCK_Region() == REGION_US;
+	return r == R_AUTO ? TXLOCK_Region() == REGION_US : r == R_US;
+}
+
+static uint32_t every_ms(void) { return (uint32_t)s_c.every * 600000u; }
+
+static bool have_pos(void) { return s_c.lat || s_c.lon; }
+
+static bool same(const char *a, const char *b)
+{
+	while (*a && *a == *b)
+		a++, b++;
+	return *a == *b;
+}
+
+static unsigned unread(void)
+{
+	unsigned n = 0;
+	for (unsigned i = 0; i < s_in_n; i++)
+		n += !s_in[i].read;
+	return n;
+}
+
+static bool for_me(const AprsHeard_t *h)  /* kind "MSG ME" */
+{
+	return h->kind[0] == 'M' && h->kind[1] == 'S' && h->kind[4] == 'M';
+}
+
+static void say(const char *t)
+{
+	unsigned i = 0;
+
+	if (s_vmode) {                        /* as a mode: on the main screen */
+		APP_ModeSay(t, COLOR_WARN);
+		return;
+	}
+	while (t[i] && i < sizeof s_say - 1u) {
+		s_say[i] = t[i];
+		i++;
+	}
+	s_say[i] = 0;
+	s_say_ms = SAY_MS;
+	s_redraw = true;
+}
+
+static char *put(char *o, const char *s) { while (*s) *o++ = *s++; *o = 0; return o; }
+
+static char *pad(char *o, char *start, unsigned w) { while ((unsigned)(o - start) < w) *o++ = ' '; *o = 0; return o; }
+
+/* "12.3" / "123" tenths of km or mi */
+static char *dist_text(char *o, uint32_t d)
+{
+	if (d < 1000u) {
+		o = APPS_PutInt(o, (int)(d / 10u));
+		*o++ = '.';
+		*o++ = (char)('0' + d % 10u);
+		*o = 0;
+		return o;
+	}
+	return APPS_PutInt(o, (int)(d / 10u > 9999u ? 9999u : d / 10u));
+}
+
+static char *age_text(char *o, uint32_t ms)
+{
+	uint32_t s = ms / 1000u;
+	if (s < 60u) { o = APPS_PutInt(o, (int)s); *o++ = 'S'; }
+	else if (s < 3600u) { o = APPS_PutInt(o, (int)(s / 60u)); *o++ = 'M'; }
+	else { o = APPS_PutInt(o, (int)(s / 3600u)); *o++ = 'H'; }
+	*o = 0;
+	return o;
+}
+
+/* ------------------------------------------------------------------ drawing */
+static void line(uint8_t y, const char *t, uint16_t fg)
+{
+	UI_PrintPadded(t, 2, y, fg, COLOR_BG, 21);
+}
+
+static void bottom(const char *hint)
+{
+	line(118, s_say_ms ? s_say : hint, s_say_ms ? COLOR_WARN : COLOR_DIM);
+}
+
+static void title(void)
+{
+	char f[12];
+
+	APPS_FormatMhz(f, aprs_freq());
+	UI_TitleBar(s_view >= V_SET ? "APRS SET" : s_view >= V_MSG ? "APRS MESSAGE" : "APRS X2", s_view >= V_MSG && s_view < V_SET ? "" : f);
+}
+
+/* The list: how many were heard, then a row each: call, what it sent, how far (or how long ago).
+ * The row UP/DOWN are on is filled. */
+#define LIST_Y(r)   ((uint8_t)(30u + 12u * (r)))
+
+static void draw_list(void)
+{
+	char b[24], *o;
+
+	if (!s_n)
+		put(b, "LISTENING");
+	else
+		put(APPS_PutInt(b, s_n), s_n == 1u ? " STATION" : " STATIONS");
+	{
+		char v[12];
+		unsigned n = 0, at = 0;
+
+		put(APPS_PutInt(put(APPS_PutInt(v, (int)RX_Good()), "/"), (int)RX_Seen()), "");
+		while (v[n])
+			n++;
+		while (b[at])
+			at++;
+		while (at < 20u - n)
+			b[at++] = ' ';
+		put(b + 20u - n, v);
+	}
+	UI_PrintPadded(b, 4, 16, COLOR_RX, COLOR_BG, 20);
+	ST7735S_FillRect(0, 27, LCD_WIDTH, 1, COLOR_FAINT);
+	for (unsigned r = 0; r < HEARD_N; r++) {
+		bool on = r < s_n && r == s_sel;
+		uint16_t bg = on ? COLOR_ACCENT : COLOR_BG;
+		const Heard_t *e = &s_heard[r];
+
+		for (o = b; o < b + 21; o++)
+			*o = ' ';
+		b[21] = 0;
+		if (r < s_n) {
+			char v[12];
+			unsigned n = 0;
+
+			for (unsigned k = 0; k < 9u && e->h.from[k]; k++)
+				b[k] = e->h.from[k];
+			for (unsigned k = 0; k < 5u && e->h.kind[k]; k++)
+				b[10u + k] = e->h.kind[k];
+			if (e->h.has_pos && have_pos()) {
+				o = dist_text(v, APRS_Distance(s_c.lat, s_c.lon, e->h.lat, e->h.lon, miles(), 0));
+				put(o, miles() ? "MI" : "KM");
+			} else
+				age_text(v, gAppsUptimeMs - e->t);
+			while (v[n])
+				n++;
+			for (unsigned k = 0; k < n && k < 6u; k++)    /* at the right */
+				b[21u - n + k] = v[k];
+		}
+		ST7735S_FillRect(0, LIST_Y(r), LCD_WIDTH, 2, bg);
+		ST7735S_FillRect(0, (uint8_t)(LIST_Y(r) + 2u), 2, 9, bg);
+		UI_PrintPadded(b, 2, (uint8_t)(LIST_Y(r) + 2u),
+		               on ? COLOR_TEXT : r < s_n && for_me(&e->h) ? COLOR_WARN : COLOR_TEXT, bg, 21);
+		ST7735S_FillRect(0, (uint8_t)(LIST_Y(r) + 9u), LCD_WIDTH, 2, bg);
+	}
+	if (unread()) {
+		put(APPS_PutInt(put(b, "2: "), (int)unread()), " NEW MESSAGE");
+		bottom(b);
+	} else {
+		char v[12];
+		unsigned n = 0, at = 0;
+
+		put(APPS_PutInt(v, (int)RADIO_Rssi() / 2 - 160), " DBM");
+		APRS_CallText(b, &s_c);
+		while (v[n])
+			n++;
+		while (b[at])
+			at++;
+		while (at < 21u - n)
+			b[at++] = ' ';
+		put(b + 21u - n, v);
+		bottom(b);
+	}
+}
+
+static void text_rows(const char *t, unsigned r, uint16_t fg);
+
+static void draw_detail(void)
+{
+	const Heard_t *e = &s_heard[s_sel];
+	char b[24], *o;
+	const char *t = e->h.text;
+
+	o = put(b, e->h.from);
+	*o++ = ' ';
+	o = age_text(o, gAppsUptimeMs - e->t);
+	o = put(o, " AGO");
+	if (e->count > 1u) {
+		o = put(o, " X");
+		APPS_PutInt(o, e->count);
+	}
+	line(15, b, COLOR_TEXT);
+	o = put(b, e->h.kind);
+	if (e->h.sym) {
+		o = put(o, " ICON ");
+		*o++ = e->h.sym_table;
+		*o++ = e->h.sym;
+		*o = 0;
+	}
+	line(ROW_Y(0), b, COLOR_INFO);
+	if (e->h.has_pos) {
+		o = put(b, "LAT ");
+		APRS_LatText(o, e->h.lat);
+		line(ROW_Y(1), b, COLOR_TEXT);
+		o = put(b, "LON ");
+		APRS_LonText(o, e->h.lon);
+		line(ROW_Y(2), b, COLOR_TEXT);
+		if (have_pos()) {
+			uint16_t brg;
+			uint32_t d = APRS_Distance(s_c.lat, s_c.lon, e->h.lat, e->h.lon, miles(), &brg);
+			o = dist_text(b, d);
+			o = put(o, miles() ? " MI  BRG " : " KM  BRG ");
+			APPS_PutInt(o, brg);
+			line(ROW_Y(3), b, COLOR_TEXT);
+		} else
+			line(ROW_Y(3), "", COLOR_TEXT);
+	} else
+		for (unsigned r = 1; r < 4; r++)
+			line(ROW_Y(r), "", COLOR_TEXT);
+	text_rows(t, 4, COLOR_DIM);
+	bottom("EXIT BACK  2 MESSAGE");
+}
+
+/* text over lines from row r on; the rest of them to row 7 blank */
+static void text_rows(const char *t, unsigned r, uint16_t fg)
+{
+	char b[24];
+
+	for (; r < 8u; r++) {
+		unsigned k = 0;
+		while (*t && k < 21u)
+			b[k++] = *t++;
+		b[k] = 0;
+		line(ROW_Y(r), b, fg);
+	}
+}
+
+static void draw_msg(void)
+{
+	static const char *const STATE[4] = { "", "SENT, NO ANSWER YET", "IT WAS RECEIVED", "IT WAS REFUSED" };
+	char b[24], *o;
+
+	line(15, STATE[s_m_acked], s_m_acked == 2u ? COLOR_INFO : COLOR_DIM);
+	o = put(b, "TO   ");
+	if (s_view == V_TYPE && s_mrow == 0)
+		TEXT_Line(&s_te, o, 12);
+	else
+		put(o, s_to[0] ? s_to : "-");
+	line(ROW_Y(0), b, s_mrow == 0 ? (s_view == V_TYPE ? COLOR_WARN : COLOR_ACCENT) : COLOR_TEXT);
+	o = put(b, "TEXT ");
+	if (s_view == V_TYPE && s_mrow == 1)
+		TEXT_Line(&s_te, o, 16);
+	else {
+		unsigned n = 0;
+		while (s_text[n])
+			n++;
+		put(o, n ? s_text + (n > 16u ? n - 16u : 0u) : "-");
+	}
+	line(ROW_Y(1), b, s_mrow == 1 ? (s_view == V_TYPE ? COLOR_WARN : COLOR_ACCENT) : COLOR_TEXT);
+	line(ROW_Y(2), "SEND", s_mrow == 2 ? COLOR_ACCENT : COLOR_TEXT);
+	line(ROW_Y(3), s_in_n ? "RECEIVED" : "NOTHING RECEIVED", COLOR_DIM);
+	for (unsigned i = 0; i < 4u; i++) {
+		b[0] = 0;
+		if (i < s_in_n) {
+			unsigned k;
+			const char *t = s_in[i].text;
+			o = put(b, s_in[i].from);
+			*o++ = ' ';
+			for (k = (unsigned)(o - b); k < 21u && *t; k++)
+				b[k] = *t++;
+			b[k] = 0;
+		}
+		line(ROW_Y(4u + i), b, s_mrow == 3u + i && i < s_in_n ? COLOR_ACCENT : i < s_in_n && !s_in[i].read ? COLOR_WARN : COLOR_TEXT);
+	}
+	if (s_view == V_TYPE) {
+		o = put(b, TEXT_ModeName(&s_te));
+		put(o, " F  * DEL  MENU OK");
+		bottom(b);
+	} else
+		bottom(s_mrow == 2 ? "MENU SEND  EXIT BACK" : s_mrow > 2 ? "MENU READ  EXIT BACK" : "MENU EDIT  EXIT BACK");
+}
+
+static void draw_read(void)
+{
+	const Msg_t *m = &s_in[s_read];
+	char b[24], *o = put(b, m->from);
+
+	*o++ = ' ';
+	put(age_text(o, gAppsUptimeMs - m->t), " AGO");
+	line(15, b, COLOR_INFO);
+	line(ROW_Y(0), "", COLOR_TEXT);
+	text_rows(m->text, 1, COLOR_TEXT);
+	bottom("MENU ANSWER EXIT BACK");
+}
+
+static const char *const MODE_NAME[RX_PROFILES] = { "1200/2200 X2", "1200/2400 X2", "1200/2200", "1200/2400" };
+static const char *const EVERY_NAME[4] = { "OFF", "10 MIN", "20 MIN", "30 MIN" };
+
+static void set_value(char *o, unsigned row)
+{
+	switch (row) {
+	case S_FREQ:
+		APPS_FormatMhz(o, aprs_freq());
+		while (*o == ' ' || (*o && o[1]))
+			o++;
+		if (!s_freq)
+			put(o + 1, " AUTO");
+		break;
+	case S_REGION: {
+		uint8_t r = region_of_freq();
+
+		if (r == R_AUTO) {
+			o = put(o, "AUTO ");
+			put(o, TXLOCK_RegionName(TXLOCK_Region()));
+		} else if (r == 0xFFu)
+			put(o, "CUSTOM");
+		else
+			put(o, REGIONS[r].label);
+		break;
+	}
+	case S_CALL:   put(o, s_c.call[0] ? s_c.call : "NOT SET"); break;
+	case S_SSID:   APPS_PutInt(o, s_c.ssid); break;
+	case S_ICON:   put(o, APRS_IconName(s_c.icon)); break;
+	case S_LAT:    APRS_LatText(o, s_c.lat); break;
+	case S_LON:    APRS_LonText(o, s_c.lon); break;
+	case S_BEACON: put(o, EVERY_NAME[s_c.every & 3u]); break;
+	default:       put(o, MODE_NAME[s_mode]); break;
+	}
+}
+
+/* the row being typed: "41 42.8_ N" */
+static void edit_value(char *o, unsigned row)
+{
+	if (row == S_CALL) {
+		TEXT_Line(&s_te, o, 7);
+		while (*o)
+			o++;
+		*o++ = ' ';
+		for (const char *m = TEXT_ModeName(&s_te); *m; )
+			*o++ = *m++;
+		*o = 0;
+		return;
+	}
+	if (row == S_FREQ) {                 /* "144.3__" */
+		for (unsigned k = 0; k < 6u; k++) {
+			if (k == 3u)
+				*o++ = '.';
+			*o++ = k < s_ed_n ? s_ed[k] : '_';
+		}
+		*o = 0;
+		return;
+	}
+	if (row != S_LAT && row != S_LON) {  /* a choice: UP/DOWN change it */
+		set_value(o, row);
+		return;
+	}
+	{
+		unsigned dd = row == S_LAT ? 2u : 3u;
+		for (unsigned k = 0; k < dd + 3u; k++) {
+			if (k == dd || k == dd + 2u)
+				*o++ = k == dd ? ' ' : '.';
+			*o++ = k < s_ed_n ? s_ed[k] : '_';
+		}
+		*o++ = ' ';
+		*o++ = row == S_LAT ? (s_ed_neg ? 'S' : 'N') : (s_ed_neg ? 'W' : 'E');
+		*o = 0;
+	}
+}
+
+static void draw_set(void)
+{
+	static const char *const LABEL[S_N] = { "FREQ", "REGION", "CALL", "SSID", "ICON", "LAT", "LON", "BEACON", "RX MODE" };
+
+	title();                             /* the frequency in the title follows FREQ/REGION edits */
+	for (unsigned r = 0; r < S_N; r++) {
+		char b[24], *o = put(b, LABEL[r]);
+		uint16_t bg = r != s_row ? COLOR_BG : s_view == V_EDIT ? COLOR_WARN : COLOR_ACCENT;
+		uint16_t fg = r == s_row && s_view == V_EDIT ? COLOR_BG : COLOR_TEXT;
+		uint8_t y = (uint8_t)(15u + 11u * r);
+
+		o = pad(o, b, 8);
+		if (s_view == V_EDIT && r == s_row)
+			edit_value(o, r);
+		else
+			set_value(o, r);
+		ST7735S_FillRect(0, y, LCD_WIDTH, 11, bg);
+		UI_PrintString(b, 2, (uint8_t)(y + 2u), fg, bg, 1);
+	}
+	if (s_view != V_EDIT)
+		bottom("MENU PICK  EXIT DONE");
+	else if (s_row == S_CALL)
+		bottom("F 123/ABC * DEL MENU");
+	else if (s_row == S_FREQ || s_row == S_LAT || s_row == S_LON)
+		bottom("TYPE, THEN MENU");
+	else
+		bottom("UP/DN, THEN MENU");
+}
+
+static void draw(bool full)
+{
+	if (full) {                           /* the screen it opens on (the menu) is still there: clear it */
+		ST7735S_FillRect(0, 0, LCD_WIDTH, LCD_HEIGHT, COLOR_BG);
+		title();
+	}
+	if (s_view == V_LIST)
+		draw_list();
+	else if (s_view == V_DETAIL)
+		draw_detail();
+	else if (s_view == V_MSG || s_view == V_TYPE)
+		draw_msg();
+	else if (s_view == V_READ)
+		draw_read();
+	else
+		draw_set();
+}
+
+/* ------------------------------------------------------------------ sending */
+/* Workaround for NRFB 1.0.26 (BK4819 0x4829): RADIO_SendAfsk calls
+ * BK4819_TxMonitor(true), whose REG_48 = 0xB8A2 write kills the tone
+ * modulation on the air. RADIO_TxTone(17, false) takes the same single-tone
+ * TxToneMode path with the monitor off; key Bell 202 1200/2200 at 1200 baud
+ * directly on REG_71/REG_72 with the core's HDLC/NRZI and pacing rules. */
+#define AFSK_MARK_HZ  1200u
+#define AFSK_SPACE_HZ 2200u
+
+static uint16_t tx_tone_word(uint16_t hz)
+{
+	return (uint16_t)(((uint32_t)hz * 1032444u + 50000u) / 100000u);
+}
+
+static void aprs_tx_start(Ax25Tx_t *t, const uint8_t *frame, unsigned len, unsigned pre, unsigned post)
+{
+	t->p = frame;
+	t->n = (uint16_t)len;
+	t->i = 0;
+	t->pre = (uint16_t)(pre ? pre : 1u);
+	t->post = (uint16_t)(post ? post : 1u);
+	t->bit = 8;
+	t->ones = 0;
+	t->flag = t->stuff = t->done = false;
+	t->level = true;
+}
+
+static int aprs_tx_next(Ax25Tx_t *t)
+{
+	int b;
+
+	if (t->stuff) {
+		t->stuff = false;
+		t->ones = 0;
+		b = 0;
+	} else {
+		if (t->bit >= 8u) {
+			if (t->pre) {
+				t->pre--;
+				t->byte = 0x7Eu;
+				t->flag = true;
+			} else if (t->i < t->n) {
+				t->byte = t->p[t->i++];
+				t->flag = false;
+			} else if (t->post) {
+				t->post--;
+				t->byte = 0x7Eu;
+				t->flag = true;
+			} else {
+				t->done = true;
+				return -1;
+			}
+			t->bit = 0;
+		}
+		b = t->byte >> t->bit++ & 1;
+		if (t->flag)
+			t->ones = 0;
+		else if (b) {
+			if (++t->ones == 5u)
+				t->stuff = true;
+		} else
+			t->ones = 0;
+	}
+	if (!b)
+		t->level = !t->level;
+	return t->level ? 1 : 0;
+}
+
+static bool send_afsk(const uint8_t *frame, unsigned len, unsigned pre)
+{
+	Ax25Tx_t t;
+	const uint16_t mark = tx_tone_word(AFSK_MARK_HZ), space = tx_tone_word(AFSK_SPACE_HZ);
+	uint32_t t0, tps = SYSTEM_TicksPerSec(), k = 0;
+	int lv;
+
+	if (!RADIO_TxTone(17, false))
+		return false;
+	aprs_tx_start(&t, frame, len, pre, 3u);
+	t0 = SYSTEM_Raw();
+	while ((lv = aprs_tx_next(&t)) >= 0) {
+		BK4819_WriteRegister(0x71, lv ? mark : space);
+		BK4819_WriteRegister(0x72, 0);
+		k++;
+		while (SYSTEM_Raw() - t0 < k * (tps / 8u) / 150u)  /* k / 1200 s */
+			;
+		if (!(k & 63u))
+			SYSTEM_WatchdogClear();
+	}
+	RADIO_TxToneOff();
+	return true;
+}
+
+/* on the air now, through the usual transmit checks; done: what to say then (0: nothing, nor why not) */
+static bool tx_frame(const uint8_t *f, unsigned n, const char *done)
+{
+	uint16_t tone = gVfo.tx_tone;        /* as a mode: the side's own VFO, but no tone or PTT ID over the packet */
+	uint8_t  pid = gVfo.ptt_id;
+	bool ok;
+
+	RX_Stop();
+	gVfo.tx_tone = 0;
+	gVfo.ptt_id = 0;
+	ok = RADIO_StartTx();
+	if (ok) {
+		if (!s_vmode)
+			line(118, "SENDING...", COLOR_TX);
+		(void)send_afsk(f, n, PRE_FLAGS);
+		RADIO_EndTx();
+	}
+	gVfo.tx_tone = tone;
+	gVfo.ptt_id = pid;
+	RX_Start(s_mode);
+	if (!ok) {
+		const char *why = RADIO_TxRefusal();
+		if (done)
+			say(why ? why : "TX REFUSED");
+		return false;
+	}
+	if (done)
+		say(done);
+	s_redraw = true;
+	return true;
+}
+
+static void send_beacon(void)
+{
+	uint8_t f[128];
+	unsigned n = APRS_BuildBeacon(&s_c, f, sizeof f);
+
+	s_beacon_ms = every_ms();
+	if (!n)
+		say("NO CALL SIGN SET");
+	else
+		tx_frame(f, n, "BEACON SENT");
+}
+
+/* The message. A new one gets the next number; the same one again keeps it, so the other station knows it already. */
+static void send_message(void)
+{
+	uint8_t f[160];
+	unsigned n;
+	char seq[3];
+
+	if (s_m_new || !s_m_seq) {
+		s_m_new = false;
+		s_m_acked = 0;
+		s_m_seq = (uint8_t)(s_m_seq % 99u + 1u);
+	}
+	seq[0] = (char)('0' + s_m_seq / 10u);
+	seq[1] = (char)('0' + s_m_seq % 10u);
+	seq[2] = 0;
+	n = APRS_BuildMessage(&s_c, s_to, s_text, seq, f, sizeof f);
+	if (!n)
+		say(!s_c.call[0] ? "NO CALL SIGN SET" : !s_text[0] ? "NO TEXT" : "NOT A CALL SIGN");
+	else if (tx_frame(f, n, "SENT"))
+		s_m_acked = 1;
+}
+
+static void send_ack(void)
+{
+	uint8_t f[160];
+	char t[10], *o = put(t, "ack");
+	unsigned n;
+
+	put(o, s_ack_seq);
+	n = APRS_BuildMessage(&s_c, s_ack_to, t, "", f, sizeof f);
+	if (n)
+		tx_frame(f, n, 0);
+}
+
+/* ------------------------------------------------------------------ messages */
+static void reply_to(const char *call)
+{
+	if (!same(s_to, call)) {
+		put(s_to, call);
+		s_m_new = true;
+		s_m_acked = 0;
+	}
+}
+
+static void type_start(void)
+{
+	put(s_typed, s_mrow ? s_text : s_to);
+	TEXT_Start(&s_te, s_typed, s_mrow ? TEXT_N : 9u, s_mrow ? TEXT_FREE : TEXT_CALL);
+	s_view = V_TYPE;
+}
+
+static void type_key(KEY_Code_t k)
+{
+	TextResult_t r = TEXT_Key(&s_te, k, gAppsUptimeMs);
+
+	if (r == TEXT_EDITING)
+		return;
+	s_view = V_MSG;
+	if (r == TEXT_CANCEL || same(s_typed, s_mrow ? s_text : s_to))
+		return;
+	put(s_mrow ? s_text : s_to, s_typed);
+	s_m_new = true;
+	s_m_acked = 0;
+	if (s_mrow < 2u)
+		s_mrow++;                        /* TO, TEXT, SEND: MENU goes on */
+}
+
+static void read_message(uint8_t i)
+{
+	s_read = i;
+	s_in[i].read = true;
+	s_view = V_READ;
+}
+
+/* a message or an answer to us */
+static void message(const AprsHeard_t *h)
+{
+	char seq[3] = { (char)('0' + s_m_seq / 10u), (char)('0' + s_m_seq % 10u), 0 };
+	unsigned i;
+
+	if (h->kind[0] != 'M') {             /* ACK, REJ: of the one just sent, by the station it went to */
+		if (s_m_acked && same(h->from, s_to) && same(h->seq, seq)) {
+			s_m_acked = h->kind[0] == 'A' ? 2u : 3u;
+			say(h->kind[0] == 'A' ? "MESSAGE RECEIVED" : "MESSAGE REFUSED");
+			RADIO_Beep(1500, 60);
+		}
+		return;
+	}
+	if (h->seq[0]) {                     /* each copy is acknowledged: our last one may have been lost */
+		put(s_ack_to, h->from);
+		put(s_ack_seq, h->seq);
+		s_ack_ms = ACK_MS;
+	}
+	for (i = 0; i < s_in_n; i++)
+		if (same(s_in[i].from, h->from) && same(s_in[i].seq, h->seq) && same(s_in[i].text, h->text))
+			return;                      /* heard already (a digipeater's copy, or sent again) */
+	if (s_in_n < INBOX_N)
+		s_in_n++;
+	for (i = s_in_n - 1u; i; i--)
+		s_in[i] = s_in[i - 1u];
+	put(s_in[0].from, h->from);
+	put(s_in[0].text, h->text);
+	put(s_in[0].seq, h->seq);
+	s_in[0].t = gAppsUptimeMs;
+	s_in[0].read = false;
+	if (s_view == V_READ)
+		s_read++;                        /* the one on the screen moved down */
+	if (s_read >= INBOX_N)
+		read_message(0);
+	if (s_mrow > 2u && s_mrow < 2u + s_in_n)
+		s_mrow++;
+	if (s_vmode) {                       /* the main screen: who, and the envelope; read when the app is opened */
+		char b[22];
+		put(put(b, "MSG FROM "), h->from);
+		APP_ModeSay(b, COLOR_WARN);
+		APP_Notify();
+	} else {
+		if (s_view == V_LIST || s_view == V_DETAIL)
+			read_message(0);             /* shown at once, unless something is being written or set */
+		say("MESSAGE FOR YOU");
+	}
+	RADIO_Beep(1500, 120);
+}
+
+/* As a mode: a station heard (not again within DUP_MS) on the main screen: "W1AW-9 12.3MI NE", or what it is */
+static void pop(const Heard_t *e)
+{
+	static const char DIR[] = "N\0\0NE\0E\0\0SE\0S\0\0SW\0W\0\0NW";   /* 3 bytes each: no table of pointers */
+	char b[24], *o = put(b, e->h.from);
+
+	*o++ = ' ';
+	*o = 0;
+	if (e->h.has_pos && have_pos()) {
+		uint16_t brg;
+		o = dist_text(o, APRS_Distance(s_c.lat, s_c.lon, e->h.lat, e->h.lon, miles(), &brg));
+		o = put(o, miles() ? "MI " : "KM ");
+		put(o, &DIR[(unsigned)((brg + 22u) / 45u) % 8u * 3u]);
+	} else
+		put(o, e->h.kind);
+	APP_ModeSay(b, COLOR_INFO);
+}
+
+/* ------------------------------------------------------------------ receiving */
+static void heard(const uint8_t *frame, unsigned len)
+{
+	static char text[200];
+	char me[10];
+	AprsHeard_t h;
+
+	if (!AX25_ToText(frame, len, text, sizeof text))
+		return;
+	MON_Event("aprs", text);
+	APRS_CallText(me, &s_c);
+	if (!APRS_Describe(text, me, &h))
+		return;
+	if (for_me(&h) || h.kind[0] == 'R' || (h.kind[0] == 'A' && h.kind[1] == 'C'))
+		message(&h);
+	for (unsigned i = 0; i < s_n; i++) {  /* heard before: to the top */
+		Heard_t e = s_heard[i];
+		bool same = true;
+		for (unsigned k = 0; same && (e.h.from[k] || h.from[k]); k++)
+			same = e.h.from[k] == h.from[k];
+		if (!same)
+			continue;
+		if (gAppsUptimeMs - e.t < DUP_MS && e.count < 255u)
+			e.count++;
+		else
+			e.count = 1;
+		e.h = h;
+		e.t = gAppsUptimeMs;
+		for (unsigned j = i; j; j--)
+			s_heard[j] = s_heard[j - 1];
+		s_heard[0] = e;
+		if (s_vmode && e.count == 1u && !for_me(&h))
+			pop(&e);
+		s_redraw = true;
+		return;
+	}
+	for (unsigned j = (s_n < HEARD_N ? s_n : HEARD_N - 1u); j; j--)
+		s_heard[j] = s_heard[j - 1];
+	s_heard[0].h = h;
+	s_heard[0].t = gAppsUptimeMs;
+	s_heard[0].count = 1;
+	if (s_n < HEARD_N)
+		s_n++;
+	if (s_view == V_LIST)
+		s_sel = 0;
+	if (!for_me(&h)) {
+		RADIO_Beep(1000, 60);
+		if (s_vmode)
+			pop(&s_heard[0]);
+	}
+	s_redraw = true;
+}
+
+/* The acknowledgement and the timed beacon, both only when nobody else is on the channel. beacon: it may go now (the app:
+ * only on the list, not while something is typed) */
+static void timers(bool beacon)
+{
+	uint32_t dt = gAppsUptimeMs - s_last;
+
+	s_last = gAppsUptimeMs;
+	if (s_ack_ms) {
+		if (s_ack_ms > dt)
+			s_ack_ms = (uint16_t)(s_ack_ms - dt);
+		else if (RADIO_Carrier())
+			s_ack_ms = 1;                /* again next time */
+		else {
+			s_ack_ms = 0;
+			send_ack();
+		}
+	}
+	if (beacon && s_c.every && s_c.call[0]) {
+		if (s_beacon_ms > dt)
+			s_beacon_ms -= dt;
+		else if (RADIO_Carrier())
+			s_beacon_ms = 0;
+		else
+			send_beacon();
+	}
+}
+
+/* ------------------------------------------------------------------ as a mode of the main screen */
+/* The system enters the app with gAppMode set (the main screen's frequency, already tuned) and leaves it at once; it goes on
+ * here in the background. Ended (tick(false)) when another app opens or the side, its mode or frequency changes; the
+ * radio's own settings back with RADIO_Apply. This app's RAM stays as it is, so the list is here when the app opens. */
+static void vm_regs(void)               /* a data band: the chip's own sound down; again after the radio sets it */
+{
+	uint16_t r = BK4819_ReadRegister(0x48);
+
+	if (r & 0xFu)
+		BK4819_WriteRegister(0x48, (uint16_t)(r & ~0xFu));
+}
+
+static void vm_end(void)
+{
+	if (!s_vmode)
+		return;
+	RX_Stop();
+	RADIO_Apply();
+	s_vmode = false;
+}
+
+static void vm_tick(bool run)
+{
+	if (!run) {
+		vm_end();
+		return;
+	}
+	RX_Tick();
+	timers(true);
+	vm_regs();                           /* one register read a tick */
+}
+
+static void load_kept(void)
+{
+	const StorageFeature_t *st = store();
+	Kept_t k;
+
+	if (st && st->load(KEPT_KEY, &k, sizeof k) == sizeof k && k.mode < RX_PROFILES) {
+		s_freq = k.freq;
+		s_mode = (uint8_t)k.mode;
+	}
+	s_kept.freq = s_freq;
+	s_kept.mode = s_mode;
+}
+
+/* the settings, the receiver and the timers: as the app (fresh = the beacon timer from the start) or as a mode */
+static void start(bool fresh)
+{
+	uint8_t p[APRS_PACK_LEN];
+
+	APP_AprsConf(p);
+	APRS_Unpack(p, &s_c);
+	if (fresh || !s_beacon_ms || s_beacon_ms > every_ms())
+		s_beacon_ms = every_ms();        /* as a mode: kept while it stops and starts again */
+	s_last = gAppsUptimeMs;
+	RX_Open(heard);
+	RX_Start(s_mode);
+}
+
+static void vm_start(void)
+{
+	vm_regs();
+	load_kept();
+	start(false);
+	s_vmode = true;
+}
+
+/* ------------------------------------------------------------------ editing */
+/* a choice row's value, and one step of it (by = 0: only read) */
+static uint8_t choice(int by)
+{
+	switch (s_row) {
+	case S_SSID:   return s_c.ssid = (uint8_t)((s_c.ssid + 16 + by) & 15);
+	case S_ICON:   return s_c.icon = (uint8_t)((s_c.icon + (int)APRS_ICONS + by) % (int)APRS_ICONS);
+	case S_BEACON: return s_c.every = (uint8_t)((s_c.every + 4 + by) & 3);
+	case S_REGION: {
+		uint8_t r = region_of_freq();
+		int idx = r == 0xFFu ? 0 : (int)r;
+
+		if (by) {
+			idx += by;
+			if (idx < 0)
+				idx += R_N;
+			else if (idx >= R_N)
+				idx -= R_N;
+			s_freq = REGIONS[idx].freq;
+		}
+		return (uint8_t)idx;
+	}
+	default:
+		if (by) {
+			s_mode = (uint8_t)((s_mode + (int)RX_PROFILES + by) % (int)RX_PROFILES);
+			RX_Start(s_mode);
+		}
+		return s_mode;
+	}
+}
+
+static bool typed_row(void) { return s_row == S_FREQ || s_row == S_CALL || s_row == S_LAT || s_row == S_LON; }
+
+static void edit_start(void)
+{
+	s_view = V_EDIT;
+	s_ed_n = 0;
+	s_old_freq = s_freq;
+	if (!typed_row())
+		s_old = choice(0);
+	else if (s_row == S_CALL) {
+		for (; s_c.call[s_ed_n] && s_ed_n < 6u; s_ed_n++)
+			s_ed[s_ed_n] = s_c.call[s_ed_n];
+		s_ed[s_ed_n] = 0;
+		TEXT_Start(&s_te, s_ed, 6, TEXT_CALL);   /* keypad letters, F numbers (ui/textentry.h) */
+	} else
+		s_ed_neg = (s_row == S_LAT ? s_c.lat : s_c.lon) < 0;
+}
+
+static void edit_done(void)
+{
+	if (s_row == S_FREQ) {
+		uint32_t f = 0;
+
+		if (s_ed_n) {
+			for (unsigned k = 0; k < 6u; k++)
+				f = f * 10u + (k < s_ed_n ? (uint32_t)(s_ed[k] - '0') : 0u);
+			f *= 100u;                       /* kHz to 10 Hz */
+			if (s_ed_n < 3u || f < 13000000u || f > 52000000u) {
+				say("130 TO 520 MHZ");
+				return;
+			}
+		}
+		s_freq = f;                          /* none typed: the region's again */
+	} else if (s_row == S_CALL) {
+		char cs[7];
+		uint8_t ss;
+		s_ed[s_ed_n] = 0;
+		if (!s_ed_n)
+			s_c.call[0] = 0;
+		else if (AX25_ParseCall(s_ed, cs, &ss))
+			for (unsigned k = 0; k < 7u; k++)
+				s_c.call[k] = cs[k];
+		else {
+			say("NOT A CALL SIGN");
+			TEXT_Start(&s_te, s_ed, 6, TEXT_CALL);   /* go on typing */
+			return;
+		}
+	} else {
+		unsigned dd = s_row == S_LAT ? 2u : 3u;
+		uint32_t deg = 0, min10 = 0;
+		int32_t v;
+		if (s_ed_n < dd + 3u) {
+			say("TYPE ALL DIGITS");
+			return;
+		}
+		for (unsigned k = 0; k < dd; k++)
+			deg = deg * 10u + (uint32_t)(s_ed[k] - '0');
+		for (unsigned k = dd; k < dd + 3u; k++)
+			min10 = min10 * 10u + (uint32_t)(s_ed[k] - '0');
+		if (min10 >= 600u || deg > (s_row == S_LAT ? 89u : 179u)) {
+			say("OUT OF RANGE");
+			return;
+		}
+		v = (int32_t)(deg * 6000u + min10 * 10u);
+		if (s_ed_neg)
+			v = -v;
+		if (s_row == S_LAT)
+			s_c.lat = v;
+		else
+			s_c.lon = v;
+	}
+	s_view = V_SET;
+}
+
+static void edit_key(KEY_Code_t k)
+{
+	int d = KEY_Digit(k);
+
+	if (!typed_row()) {
+		if (k == KEY_ACT_UP || k == KEY_ACT_DOWN)
+			(void)choice(k == KEY_ACT_UP ? 1 : -1);
+		else if (k == KEY_ACT_MENU)
+			s_view = V_SET;
+		else if (k == KEY_ACT_EXIT) {        /* as it was */
+			if (s_row == S_SSID)
+				s_c.ssid = s_old;
+			else if (s_row == S_ICON)
+				s_c.icon = s_old;
+			else if (s_row == S_BEACON)
+				s_c.every = s_old;
+			else if (s_row == S_REGION)
+				s_freq = s_old_freq;
+			else if (s_mode != s_old) {
+				s_mode = s_old;
+				RX_Start(s_mode);
+			}
+			s_view = V_SET;
+		}
+	} else if (s_row == S_CALL) {
+		TextResult_t r = TEXT_Key(&s_te, k, gAppsUptimeMs);
+		s_ed_n = s_te.len;
+		if (r == TEXT_DONE)
+			edit_done();
+		else if (r == TEXT_CANCEL)
+			s_view = V_SET;
+	} else if (k == KEY_ACT_EXIT) {
+		s_view = V_SET;
+	} else if (k == KEY_ACT_MENU) {
+		edit_done();
+	} else if (k == KEY_STAR) {
+		if (s_row == S_FREQ)
+			s_ed_n = 0;
+		else
+			s_ed_neg = !s_ed_neg;
+	} else if (d >= 0) {
+		unsigned dd = s_row == S_LAT ? 2u : 3u;
+		if (s_ed_n < (s_row == S_FREQ ? 6u : dd + 3u))
+			s_ed[s_ed_n++] = (char)('0' + d);
+	}
+	s_redraw = true;
+}
+
+/* ------------------------------------------------------------------ the app */
+static void enter(void)
+{
+	if (gAppMode) {                      /* as the main screen's mode */
+		vm_start();
+		return;
+	}
+	s_vfo_was = gVfo;
+	APP_HoldSaves(true);
+	load_kept();
+	gVfo.freq = aprs_freq();
+	gVfo.tx_freq = 0;
+	gVfo.rx_only = false;
+	gVfo.rx_tone = gVfo.tx_tone = 0;
+	gVfo.narrow = false;
+	gVfo.mod = MOD_FM;
+	gVfo.ptt_id = 0;
+	RADIO_Apply();
+	start(true);
+#if MON_ENABLE
+	gMonApp = RX_Monitor;
+#endif
+	s_view = V_LIST;
+	s_sel = 0;
+	s_say_ms = 0;
+	s_redraw = true;
+	s_drawn = 0xFF;
+}
+
+static void leave(void)
+{
+	uint8_t p[APRS_PACK_LEN];
+
+	if (s_vmode) {
+		if (!APP_Background(vm_tick))
+			vm_end();
+		return;
+	}
+	RX_Stop();
+#if MON_ENABLE
+	gMonApp = 0;
+#endif
+	gVfo = s_vfo_was;
+	RADIO_Apply();
+	APP_HoldSaves(false);
+	APRS_Pack(&s_c, p);
+	APP_SetAprsConf(p);
+	if ((s_freq != s_kept.freq || s_mode != s_kept.mode) && store()) {
+		s_kept.freq = s_freq;
+		s_kept.mode = s_mode;
+		(void)store()->save(KEPT_KEY, &s_kept, sizeof s_kept);
+	}
+}
+
+static AppsResult_t key(KEY_Code_t k)
+{
+	s_keyed = true;
+	if (s_view == V_EDIT) {
+		edit_key(k);
+		return APPS_STAY;
+	}
+	if (s_view == V_TYPE) {
+		type_key(k);
+		s_redraw = true;
+		return APPS_STAY;
+	}
+	if (s_view == V_READ) {
+		if (k == KEY_ACT_EXIT)
+			s_view = V_MSG;
+		else if (k == KEY_ACT_MENU) {
+			reply_to(s_in[s_read].from);
+			s_mrow = 1;
+			type_start();
+		} else if (k == KEY_ACT_UP && s_read)
+			read_message((uint8_t)(s_read - 1u));
+		else if (k == KEY_ACT_DOWN && s_read + 1u < s_in_n)
+			read_message((uint8_t)(s_read + 1u));
+		s_redraw = true;
+		return APPS_STAY;
+	}
+	if (s_view == V_MSG) {
+		unsigned rows = 3u + s_in_n;
+		if (k == KEY_ACT_EXIT)
+			s_view = V_LIST;
+		else if (k == KEY_ACT_UP)
+			s_mrow = (uint8_t)((s_mrow + rows - 1u) % rows);
+		else if (k == KEY_ACT_DOWN)
+			s_mrow = (uint8_t)((s_mrow + 1u) % rows);
+		else if (k == KEY_ACT_MENU) {
+			if (s_mrow < 2u)
+				type_start();
+			else if (s_mrow == 2u)
+				send_message();
+			else
+				read_message((uint8_t)(s_mrow - 3u));
+		}
+		s_redraw = true;
+		return APPS_STAY;
+	}
+	if (s_view == V_SET) {
+		if (k == KEY_ACT_EXIT) {
+			uint8_t p[APRS_PACK_LEN];
+			APRS_Pack(&s_c, p);
+			APRS_Unpack(p, &s_c);             /* as it will be kept (1/10 minute) */
+			s_beacon_ms = every_ms();
+			s_view = V_LIST;
+			if (gVfo.freq != aprs_freq()) {
+				gVfo.freq = aprs_freq();
+				RX_Stop();
+				RADIO_Apply();
+				RX_Start(s_mode);
+			}
+		} else if (k == KEY_ACT_UP)
+			s_row = (uint8_t)((s_row + S_N - 1u) % S_N);
+		else if (k == KEY_ACT_DOWN)
+			s_row = (uint8_t)((s_row + 1u) % S_N);
+		else if (k == KEY_ACT_MENU)
+			edit_start();
+		s_redraw = true;
+		return APPS_STAY;
+	}
+	if (s_view == V_DETAIL) {
+		if (k == KEY_ACT_EXIT || k == KEY_ACT_MENU)
+			s_view = V_LIST;
+		else if (k == KEY_2) {               /* a message to this station */
+			reply_to(s_heard[s_sel].h.from);
+			s_mrow = 1;
+			s_view = V_MSG;
+		}
+		else if (k == KEY_ACT_UP && s_sel)
+			s_sel--;
+		else if (k == KEY_ACT_DOWN && s_sel + 1u < s_n)
+			s_sel++;
+		s_redraw = true;
+		return APPS_STAY;
+	}
+	if (k == KEY_ACT_EXIT)
+		return APPS_EXIT;
+	if (k == KEY_ACT_UP && s_sel)
+		s_sel--;
+	else if (k == KEY_ACT_DOWN && s_sel + 1u < s_n)
+		s_sel++;
+	else if (k == KEY_ACT_MENU && s_n)
+		s_view = V_DETAIL;
+	else if (k == KEY_STAR) {
+		s_view = V_SET;
+		s_row = 0;
+	} else if (k == KEY_2) {
+		s_view = V_MSG;
+		s_mrow = unread() ? 3u : s_to[0] ? 1u : 0u;
+	} else if (k == KEY_1)
+		send_beacon();
+	else if (k == KEY_0) {
+		s_mode = (uint8_t)((s_mode + 1u) % RX_PROFILES);
+		RX_Start(s_mode);
+		say(MODE_NAME[s_mode]);
+	}
+	s_redraw = true;
+	return APPS_STAY;
+}
+
+static AppsResult_t tick(bool full)
+{
+	RX_Tick();
+	if (s_say_ms && (s_say_ms = s_say_ms > APP_TICK_MS ? (uint16_t)(s_say_ms - APP_TICK_MS) : 0) == 0)
+		s_redraw = true;
+	if ((s_stat_ms = (uint16_t)(s_stat_ms + APP_TICK_MS)) >= 1000u) {   /* counts and ages */
+		s_stat_ms = 0;
+		if (s_view == V_LIST)
+			s_redraw = true;
+	}
+	timers(s_view == V_LIST);
+	if (full || ((s_redraw || s_drawn != s_view) && (s_keyed || !RX_Busy()))) {
+		s_keyed = false;
+		draw(full || (s_drawn != s_view && s_view <= V_DETAIL) || (s_drawn >= V_SET) != (s_view >= V_SET) || (s_drawn >= V_MSG) != (s_view >= V_MSG));   /* the title */
+		s_drawn = s_view;
+		s_redraw = false;
+	}
+	return APPS_STAY;
+}
+
+USER_APP_RX("APRS X2", enter, key, tick, leave,
+	"UP/DN  PICK\nMENU  DETAILS\n1  SEND BEACON\n2  MESSAGES\n*  SETTINGS\n0  RX MODE\n3/5 = GOOD/HEARD\nEXIT  LEAVE\nIN SETTINGS:\nMENU  PICK OR KEEP\nUP/DN  CHANGE\n*  N/S OR E/W");
+
+/* from manifest.json */
+#define APP_VERSION "1.2"
+#define APP_TITLE "APRS X2"
+#define APP_CATEGORY "Digital"
+#define APP_ABOUT "The APRS app 1.6 with a receiver of its own: two samples a bit, both decoded, one wrong bit mended. Method by @jpontius (KD8IAY), 1200/2400 filters by @mjrsnyder. From github.com/MegaTheLEGEND/UV-5R-Mini-Apps."
+#define APP_NEEDS "APP_Background"
+#define APP_SYSTEM "1.0.26"
+#define APP_WARN "Experimental."
+//@file aprs_pkt.c
+/* Open-UV5R-Mini: APRS position reports out, heard packets described. See radio/aprs.h. */
+#include "radio/aprs.h"
+#include "radio/aprsconf.h"
+#include "radio/ax25.h"
+
+const char *APRS_IconName(uint8_t i)
+{
+	return APRSCONF_ICONS[i % APRS_ICONS].name;
+}
+
+void APRS_Pack(const AprsConf_t *c, uint8_t out[APRS_PACK_LEN]) { aprsconf_pack(c, out); }
+void APRS_Unpack(const uint8_t in[APRS_PACK_LEN], AprsConf_t *c) { aprsconf_unpack(in, c); }
+
+static char *put_num(char *b, uint32_t v, unsigned digits)
+{
+	for (unsigned k = digits; k; k--) {
+		b[k - 1] = (char)('0' + v % 10u);
+		v /= 10u;
+	}
+	return b + digits;
+}
+
+char *APRS_CallText(char *out, const AprsConf_t *c)
+{
+	char *o = out;
+	for (const char *p = c->call; *p; )
+		*o++ = *p++;
+	if (c->ssid) {
+		*o++ = '-';
+		if (c->ssid >= 10u)
+			*o++ = '1';
+		*o++ = (char)('0' + c->ssid % 10u);
+	}
+	*o = 0;
+	return o;
+}
+
+/* DDMM.mm or DDDMM.mm and the hemisphere letter */
+static char *angle_text(char *b, int32_t v, unsigned deg_digits, char pos, char neg)
+{
+	uint32_t a = (uint32_t)(v < 0 ? -v : v);
+	b = put_num(b, a / 6000u, deg_digits);
+	b = put_num(b, a / 100u % 60u, 2);
+	*b++ = '.';
+	b = put_num(b, a % 100u, 2);
+	*b++ = v < 0 ? neg : pos;
+	*b = 0;
+	return b;
+}
+
+char *APRS_LatText(char *b, int32_t lat) { return angle_text(b, lat, 2, 'N', 'S'); }
+char *APRS_LonText(char *b, int32_t lon) { return angle_text(b, lon, 3, 'E', 'W'); }
+
+unsigned APRS_PositionInfo(const AprsConf_t *c, char *out, unsigned max)
+{
+	char *o = out;
+	const char *cm = APRS_COMMENT;
+
+	if (max < 21u + sizeof APRS_COMMENT)
+		return 0;
+	*o++ = '=';                           /* position, no time, takes messages */
+	o = APRS_LatText(o, c->lat);
+	*o++ = APRSCONF_ICONS[c->icon % APRS_ICONS].table;
+	o = APRS_LonText(o, c->lon);
+	*o++ = APRSCONF_ICONS[c->icon % APRS_ICONS].code;
+	while (*cm)
+		*o++ = *cm++;
+	*o = 0;
+	return (unsigned)(o - out);
+}
+
+unsigned APRS_BuildBeacon(const AprsConf_t *c, uint8_t *frame, unsigned max)
+{
+	char info[64], src[10];
+	unsigned n;
+
+	if (!c->call[0])
+		return 0;
+	n = APRS_PositionInfo(c, info, sizeof info);
+	APRS_CallText(src, c);
+	return AX25_BuildUi(frame, max, APRS_TOCALL, src, APRS_PATH, (const uint8_t *)info, n);
+}
+
+unsigned APRS_BuildMessage(const AprsConf_t *c, const char *to, const char *text, const char *seq, uint8_t *frame, unsigned max)
+{
+	char info[88], src[10], cs[7];
+	uint8_t ssid;
+	unsigned n = 0;
+
+	if (!c->call[0] || !text[0] || !AX25_ParseCall(to, cs, &ssid))
+		return 0;
+	info[n++] = ':';
+	for (unsigned i = 0; i < 9u; i++)     /* always 9 characters */
+		info[n++] = *to ? *to++ : ' ';
+	info[n++] = ':';
+	for (unsigned i = 0; i < 67u && text[i]; i++)
+		info[n++] = text[i];
+	if (*seq)
+		info[n++] = '{';
+	for (unsigned i = 0; i < 5u && seq[i]; i++)
+		info[n++] = seq[i];
+	APRS_CallText(src, c);
+	return AX25_BuildUi(frame, max, APRS_TOCALL, src, APRS_PATH, (const uint8_t *)info, n);
+}
+
+/* ------------------------------------------------------------------ heard packets */
+static void copy(char *d, const char *s, unsigned n)
+{
+	while (n-- > 1 && *s)
+		*d++ = *s++;
+	*d = 0;
+}
+
+static bool digit(char c) { return c >= '0' && c <= '9'; }
+
+/* "DDMM.mmN" (spaces of position ambiguity count as 0) -> 1/100 minute; false if not that */
+static bool parse_angle(const char *s, unsigned deg_digits, char pos, char neg, int32_t *out)
+{
+	uint32_t v = 0;
+	unsigned n = deg_digits + 2u;
+
+	for (unsigned i = 0; i < n + 3u; i++) {
+		char c = s[i];
+		if (i == n) {
+			if (c != '.')
+				return false;
+			continue;
+		}
+		if (c == ' ')
+			c = '0';
+		if (!digit(c))
+			return false;
+		v = v * 10u + (uint32_t)(c - '0');
+	}
+	/* v = degrees, minutes, hundredths as decimal digits */
+	{
+		uint32_t deg = v / 10000u, rest = v % 10000u;
+		if (rest >= 6000u)
+			return false;
+		v = deg * 6000u + rest;
+	}
+	if (s[n + 3u] == pos)
+		*out = (int32_t)v;
+	else if (s[n + 3u] == neg)
+		*out = -(int32_t)v;
+	else
+		return false;
+	return true;
+}
+
+static bool b91(const char *s, uint32_t *out)
+{
+	uint32_t v = 0;
+	for (int i = 0; i < 4; i++) {
+		if (s[i] < 33 || s[i] > 124)
+			return false;
+		v = v * 91u + (uint32_t)(s[i] - 33);
+	}
+	*out = v;
+	return true;
+}
+
+/* a position after its type character: plain or compressed; returns the comment that follows, or 0 */
+static const char *parse_pos(const char *p, AprsHeard_t *h)
+{
+	uint32_t y, x;
+
+	if (digit(p[0]) || p[0] == ' ') {     /* plain: DDMM.mmN T DDDMM.mmW C */
+		if (!parse_angle(p, 2, 'N', 'S', &h->lat) || !p[8] || !parse_angle(p + 9, 3, 'E', 'W', &h->lon) || !p[18])
+			return 0;
+		h->sym_table = p[8];
+		h->sym = p[18];
+		h->has_pos = true;
+		return p + 19;
+	}
+	if (b91(p + 1, &y) && b91(p + 5, &x) && p[9]) {   /* compressed: T YYYY XXXX C cs T */
+		/* latitude 90 - y / 380926 degrees, longitude -180 + x / 190463 degrees; in 1/100 minute */
+		h->lat = 540000 - (int32_t)(y / 380926u * 6000u + y % 380926u * 6000u / 380926u);
+		h->lon = -1080000 + (int32_t)(x / 190463u * 6000u + x % 190463u * 6000u / 190463u);
+		h->sym_table = p[0];
+		h->sym = p[9];
+		h->has_pos = true;
+		{
+			const char *c = p + 10;
+			for (int k = 0; k < 3 && *c; k++)
+				c++;
+			return c;
+		}
+	}
+	return 0;
+}
+
+/* Mic-E: the latitude is in the destination address, the longitude in the information (APRS 1.01 chapter 10) */
+static void parse_mice(const char *dst, const char *p, AprsHeard_t *h)
+{
+	uint32_t v = 0;
+	bool north, west, plus100;
+	int deg, min, hun;
+
+	for (int i = 0; i < 6; i++) {
+		char c = dst[i];
+		int d;
+		if (c >= '0' && c <= '9') d = c - '0';
+		else if (c >= 'A' && c <= 'J') d = c - 'A';
+		else if (c >= 'P' && c <= 'Y') d = c - 'P';
+		else if (c == 'K' || c == 'L' || c == 'Z') d = 0;
+		else return;
+		v = v * 10u + (uint32_t)d;
+	}
+	north = dst[3] >= 'P' && dst[3] <= 'Z';
+	plus100 = dst[4] >= 'P' && dst[4] <= 'Z';
+	west = dst[5] >= 'P' && dst[5] <= 'Z';
+	if (!p[0] || !p[1] || !p[2] || !p[3] || !p[4] || !p[5] || !p[6] || !p[7])
+		return;
+	deg = p[0] - 28 + (plus100 ? 100 : 0);
+	if (deg >= 180 && deg <= 189) deg -= 80;
+	else if (deg >= 190 && deg <= 199) deg -= 190;
+	min = p[1] - 28;
+	if (min >= 60) min -= 60;
+	hun = p[2] - 28;
+	if (deg < 0 || deg > 179 || min < 0 || min > 59 || hun < 0 || hun > 99 || v / 10000u > 89u)
+		return;
+	h->lat = (int32_t)(v / 10000u * 6000u + v % 10000u);
+	if (!north)
+		h->lat = -h->lat;
+	h->lon = deg * 6000 + min * 100 + hun;
+	if (west)
+		h->lon = -h->lon;
+	h->sym = p[6];
+	h->sym_table = p[7];
+	h->has_pos = true;
+	copy(h->text, p + 8, sizeof h->text);
+}
+
+/* a message to us: its number off the end ("{01", or "{01}" and an answer's number), or is it an answer to one of ours */
+static void message(AprsHeard_t *h, const char *from)
+{
+	char *t = h->text;
+	const char *s = t;
+	bool ack = t[0] == 'a' && t[1] == 'c' && t[2] == 'k', rej = t[0] == 'r' && t[1] == 'e' && t[2] == 'j';
+	unsigned n = 0;
+
+	if ((ack || rej) && t[3]) {
+		for (s = t + 3; n < 5u && (digit(*s) || (*s >= 'A' && *s <= 'Z') || (*s >= 'a' && *s <= 'z')); )
+			h->seq[n++] = *s++;
+		h->seq[n] = 0;
+		if (n && (!*s || *s == '}')) {
+			copy(h->kind, ack ? "ACK" : "REJ", sizeof h->kind);
+			return;
+		}
+		h->seq[0] = 0;
+		n = 0;
+	}
+	for (s = from; *s && *s != '{'; s++)  /* in the packet: a long text's number is past what h->text takes */
+		;
+	if (!*s)
+		return;
+	if ((unsigned)(s - from) < sizeof h->text)
+		t[s - from] = 0;
+	s++;
+	while (n < 5u && *s && *s != '}')
+		h->seq[n++] = *s++;
+	h->seq[n] = 0;
+}
+
+bool APRS_Describe(const char *t, const char *me, AprsHeard_t *h)
+{
+	const char *gt = t, *info, *k;
+	char dst[7];
+	unsigned n = 0;
+
+	h->from[0] = h->kind[0] = h->text[0] = h->seq[0] = 0;
+	h->has_pos = false;
+	h->lat = h->lon = 0;
+	h->sym_table = h->sym = 0;
+	while (*gt && *gt != '>')
+		gt++;
+	if (*gt != '>' || gt == t)
+		return false;
+	for (const char *p = t; p < gt && n < sizeof h->from - 1u; p++)
+		h->from[n++] = *p;
+	h->from[n] = 0;
+	for (n = 0, k = gt + 1; *k && *k != ',' && *k != ':' && *k != '-' && n < 6u; k++)
+		dst[n++] = *k;
+	dst[n] = 0;
+	for (info = gt; *info && *info != ':'; info++)
+		;
+	if (!*info)
+		return false;
+	info++;
+
+	switch (info[0]) {
+	case '!': case '=':
+		copy(h->kind, "POS", sizeof h->kind);
+		k = parse_pos(info + 1, h);
+		copy(h->text, k ? k : info + 1, sizeof h->text);
+		break;
+	case '/': case '@':                   /* with a time stamp first (7 characters) */
+		copy(h->kind, "POS", sizeof h->kind);
+		k = info[1] && info[7] ? parse_pos(info + 8, h) : 0;
+		copy(h->text, k ? k : info + 1, sizeof h->text);
+		break;
+	case '`': case '\'': case 0x1C: case 0x1D:
+		copy(h->kind, "MIC-E", sizeof h->kind);
+		if (n == 6u)
+			parse_mice(dst, info + 1, h);
+		break;
+	case ':': {                           /* :ADDRESSEE:text */
+		char to[10];
+		unsigned m = 0;
+		for (k = info + 1; *k && *k != ':' && m < 9u; k++)
+			if (*k != ' ')
+				to[m++] = *k;
+		to[m] = 0;
+		{
+			bool mine = me && *me;
+			const char *a = to, *b = me;
+			while (mine && (*a || *b))
+				if (*a++ != *b++)
+					mine = false;
+			copy(h->kind, mine ? "MSG ME" : "MSG", sizeof h->kind);
+			copy(h->text, *k == ':' ? k + 1 : info + 1, sizeof h->text);
+			if (mine)
+				message(h, *k == ':' ? k + 1 : info + 1);
+		}
+		break;
+	}
+	case '>': copy(h->kind, "STATUS", sizeof h->kind); copy(h->text, info + 1, sizeof h->text); break;
+	case ';': copy(h->kind, "OBJECT", sizeof h->kind); copy(h->text, info + 1, sizeof h->text); break;
+	case ')': copy(h->kind, "ITEM", sizeof h->kind);   copy(h->text, info + 1, sizeof h->text); break;
+	case '_': copy(h->kind, "WX", sizeof h->kind);     copy(h->text, info + 1, sizeof h->text); break;
+	case 'T': copy(h->kind, "TELEM", sizeof h->kind);  copy(h->text, info + 1, sizeof h->text); break;
+	case '}': copy(h->kind, "3RD PT", sizeof h->kind); copy(h->text, info + 1, sizeof h->text); break;
+	default:  copy(h->kind, "OTHER", sizeof h->kind);  copy(h->text, info, sizeof h->text); break;
+	}
+	return true;
+}
+
+/* ------------------------------------------------------------------ distance */
+/* sine of whole degrees, Q14 (Bhaskara's formula: within 0.2 %) */
+static int32_t sin_deg(int32_t d)
+{
+	int32_t s = 1;
+	d %= 360;
+	if (d < 0)
+		d += 360;
+	if (d >= 180) {
+		d -= 180;
+		s = -1;
+	}
+	return s * (4 * d * (180 - d) * 16384 / (40500 - d * (180 - d)));
+}
+
+static uint32_t isqrt(uint32_t v)
+{
+	uint32_t r = 0, b = 1u << 30;
+	while (b > v)
+		b >>= 2;
+	while (b) {
+		if (v >= r + b) {
+			v -= r + b;
+			r = (r >> 1) + b;
+		} else
+			r >>= 1;
+		b >>= 2;
+	}
+	return r;
+}
+
+/* degrees of atan(n / d) for 0 <= n <= d, d > 0 */
+static int32_t atan_deg(uint32_t n, uint32_t d)
+{
+	uint32_t z = (uint32_t)((n >> 4) * 1024u / ((d >> 4) ? (d >> 4) : 1u));    /* Q10 */
+	if (z > 1024u)
+		z = 1024u;
+	/* atan z ~ 45 z + 15.64 z (1 - z) degrees */
+	return (int32_t)((45u * z + 1564u * z / 100u * (1024u - z) / 1024u + 512u) / 1024u);
+}
+
+uint32_t APRS_Distance(int32_t lat1, int32_t lon1, int32_t lat2, int32_t lon2, bool miles, uint16_t *bearing)
+{
+	int32_t dy = lat2 - lat1, dl = lon2 - lon1, dx;
+	uint32_t ax, ay, hyp;
+	unsigned sh = 0;
+	int32_t b;
+
+	if (dl > APRS_LON_MAX) dl -= 2 * APRS_LON_MAX;
+	if (dl < -APRS_LON_MAX) dl += 2 * APRS_LON_MAX;
+	dx = dl * (sin_deg((lat1 + lat2) / 12000 + 90) >> 4) / 1024;   /* times cos(mean latitude); no 64-bit sums */
+	ax = (uint32_t)(dx < 0 ? -dx : dx);
+	ay = (uint32_t)(dy < 0 ? -dy : dy);
+	while ((ax >> sh) > 46000u || (ay >> sh) > 46000u)
+		sh++;
+	hyp = isqrt((ax >> sh) * (ax >> sh) + (ay >> sh) * (ay >> sh)) << sh;
+	if (bearing) {                        /* clockwise from north */
+		if (!ax && !ay)
+			b = 0;
+		else if (ax <= ay)
+			b = atan_deg(ax, ay);
+		else
+			b = 90 - atan_deg(ay, ax);
+		if (dy < 0) b = 180 - b;
+		if (dx < 0) b = 360 - b;
+		*bearing = (uint16_t)(b % 360);
+	}
+	/* 1/100 minute = 18.52 m = 0.1852 tenths of a km, or 0.11508 tenths of a mile */
+	return miles ? hyp / 10u * 11508u / 10000u : hyp / 10u * 1852u / 1000u;
+}
+//@file aprs_rx.c
+/* APRS X2: receive at two samples a bit.
+ *
+ * The method is @jpontius' (KD8IAY), measured on an NRFB radio and written up in Open-UV5R-Mini issue 164; his TNC BLE
+ * (github.com/jpontius/uv5r-mini-apps) is where the register values and the window handling come from. The chip syncs on
+ * noise and its bit clock then runs free, so at 1200 its samples land anywhere in the bits. At 2400 one of every two
+ * samples is near the middle of a bit: both streams are decoded, and the FCS says which one was right.
+ *
+ * RX_2400_X2 adds the modem mode and audio filters of Open-UV5R-Mini pull request 103 (@mjrsnyder), which decoded a
+ * station on an NRF V0.27 where the 1200/2200 mode gave nothing. */
+#include "app/userapp.h"
+#include "app/monitor.h"
+#include "app/scratch.h"
+#include "driver/bk4819.h"
+#include "radio/fskrx.h"
+#include "aprs_rx.h"
+
+#define CLOCK_X2      24778u             /* REG_72: 2400 Hz as a tone word */
+#define WINDOW_LONG   0x00E0u            /* REG_5D bits 7-5: windows of about 2042 bytes instead of 250 */
+#define SYNC_X2       0xFFFCu            /* two flags as they look at two samples a bit */
+#define GAIN_FULL     0x03F0u            /* REG_48: receive gain open, speaker gain down */
+#define FRAME_MAX     332u
+#define FRAME_MIN     18u                /* two addresses, control, one byte, FCS */
+#define ORDERS        4u                 /* bit 0: low bit first, bit 1: high byte first */
+#define STREAMS       (ORDERS * 2u)
+#define LEVEL_MS      500u
+#define FLAG_BITS     7u                 /* of a flag's 8 bits, those stored before it is recognised */
+#define PREAMBLE      3u                 /* flags in a row: noise gives two of them about twice a minute */
+#define SAME_MS       3000u
+#define GAP_MS        500u
+#define TAIL_MS       300u               /* flags this soon after a good frame are the end of it */
+#define BUSY_MS       1500u
+#define WINDOW_MS     5000u
+#define QUIET_MS      300u
+#define FIFO_MS       53u                /* 8 words at two samples a bit */
+#define SLOW_MS       30u
+#define FULL_WORDS    4u                 /* what the firmware reads at an "almost full" interrupt */
+#define FCS_GOOD      0xF0B8u            /* what the CRC leaves over a frame and its FCS */
+#define FCS_POLY      0x8408u
+
+typedef struct {
+	uint16_t nb;                         /* bits since the last flag */
+	uint8_t  level, ones, flags;
+	bool     in, tail;                   /* tail: the flags now are those after a frame, not a preamble */
+	uint8_t  buf[FRAME_MAX];
+} Stream_t;
+
+static const uint8_t AF_REG[] = { 0x2B, 0x43, 0x48, 0x54, 0x55, 0x75 };
+#define AF_N (sizeof AF_REG)
+
+static Stream_t *s_stream;               /* [STREAMS], in the scratch RAM: order * 2 + phase */
+static RxFrame_t s_frame_cb;
+static uint16_t  s_af[AF_N];
+static uint16_t  s_words, s_syncs, s_last_fcs;
+static uint16_t  s_seen, s_good;
+static uint32_t  s_last_ms, s_flag_ms, s_open_ms, s_carrier_ms, s_tick_ms;
+static uint8_t   s_profile;
+static bool      s_on, s_af_saved, s_raw;
+static uint32_t  s_level_ms;
+
+static bool x2(void) { return s_profile <= RX_2400_X2; }
+
+static uint16_t crc_step(uint16_t c) { return (uint16_t)(c & 1u ? c >> 1 ^ FCS_POLY : c >> 1); }
+
+static uint16_t crc(const uint8_t *p, unsigned n)
+{
+	uint16_t c = 0xFFFFu;
+
+	while (n--) {
+		c ^= *p++;
+		for (unsigned k = 0; k < 8u; k++)
+			c = crc_step(c);
+	}
+	return c;
+}
+
+/* One wrong tone sample is two wrong bits side by side once NRZI is undone. left: what the CRC left over the n bytes,
+ * xor FCS_GOOD. False if no such pair explains it. */
+static bool mend(uint8_t *p, unsigned n, uint16_t left)
+{
+	uint16_t a = FCS_POLY;               /* what one wrong bit k leaves, from the last bit back */
+
+	for (unsigned k = n * 8u - 1u; k; k--) {
+		uint16_t b = crc_step(a);
+
+		if ((uint16_t)(a ^ b) == left) {
+			p[k >> 3] ^= (uint8_t)(1u << (k & 7u));
+			p[(k - 1u) >> 3] ^= (uint8_t)(1u << ((k - 1u) & 7u));
+			return true;
+		}
+		a = b;
+	}
+	return false;
+}
+
+/* Mending fits about one damaged frame in 80 by chance, noise too: what it gives must also look like an APRS packet. */
+static bool looks_aprs(const uint8_t *p, unsigned n)
+{
+	unsigned i = 0;
+
+	do {
+		if (i + 9u > n || i >= 70u)
+			return false;
+		for (unsigned k = 0; k < 6u; k++) {
+			char c = (char)(p[i + k] >> 1);
+
+			if ((p[i + k] & 1u) || !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || (c == ' ' && k)))
+				return false;
+		}
+		i += 7u;
+	} while (!(p[i - 1u] & 1u));
+	if (i < 14u || p[i] != 0x03u || p[i + 1u] != 0xF0u)
+		return false;
+	for (i += 2u; i < n; i++)            /* 0x1C to 0x1F and 0x7F: Mic-E */
+		if ((p[i] < 0x1Cu || p[i] > 0x7Fu) && p[i] != '\r' && p[i] != '\n')
+			return false;
+	return true;
+}
+
+static void frame(uint8_t *p, unsigned n)
+{
+	uint16_t left = (uint16_t)(crc(p, n) ^ FCS_GOOD), fcs;
+	uint32_t now = SYSTEM_Ms();
+
+	if (left && !(mend(p, n, left) && looks_aprs(p, n - 2u)))
+		return;
+	fcs = (uint16_t)(p[n - 2u] | p[n - 1u] << 8);
+	if (s_good && fcs == s_last_fcs && now - s_last_ms < SAME_MS)
+		return;                          /* the other stream's copy */
+	s_last_fcs = fcs;
+	s_last_ms = now;
+	s_flag_ms = 0;                       /* the packet is in: the screen may be drawn */
+	s_good++;
+	s_frame_cb(p, n - 2u);
+}
+
+static void flag(Stream_t *s)
+{
+	unsigned bits = s->nb - FLAG_BITS;
+
+	if (!s->in || s->nb < FLAG_BITS) {
+		s->flags = 0;
+		s->tail = false;
+	} else if (!bits) {
+		if (s->flags < PREAMBLE)
+			s->flags++;
+		if (s->flags >= PREAMBLE) {
+			uint32_t now = SYSTEM_Ms();
+
+			if (!s->tail && now - s_last_ms > TAIL_MS) {
+				if (now - s_flag_ms > GAP_MS)
+					s_seen++;
+				s_flag_ms = now;
+			}
+		}
+	} else {
+		s->flags = 0;
+		s->tail = bits >= FRAME_MIN * 8u;
+		if (s->tail && !(bits & 7u))
+			frame(s->buf, bits >> 3);
+	}
+	s->in = true;
+	s->nb = 0;
+	s->ones = 0;
+}
+
+static void store(Stream_t *s, unsigned bit)
+{
+	if (!s->in)
+		return;
+	if (s->nb >= FRAME_MAX * 8u) {
+		s->in = false;
+		return;
+	}
+	if (!(s->nb & 7u))
+		s->buf[s->nb >> 3] = 0;
+	s->buf[s->nb >> 3] |= (uint8_t)(bit << (s->nb & 7u));
+	s->nb++;
+}
+
+static void sample(Stream_t *s, unsigned level)
+{
+	bool one = level == s->level;        /* NRZI */
+
+	s->level = (uint8_t)level;
+	if (one) {
+		if (s->ones < 7u)
+			s->ones++;
+		if (s->ones == 7u)
+			s->in = false;
+		else
+			store(s, 1);
+	} else if (s->ones == 6u)
+		flag(s);
+	else {
+		if (s->ones != 5u)               /* after five 1s: stuffed by the sender */
+			store(s, 0);
+		s->ones = 0;
+	}
+}
+
+static void streams_reset(void)
+{
+	for (unsigned k = 0; k < STREAMS; k++) {
+		s_stream[k].in = s_stream[k].tail = false;
+		s_stream[k].ones = s_stream[k].flags = 0;
+		s_stream[k].nb = 0;
+	}
+}
+
+static void af_put_back(void)
+{
+	if (s_af_saved)
+		for (unsigned i = 0; i < AF_N; i++)
+			BK4819_WriteRegister(AF_REG[i], s_af[i]);
+	s_af_saved = false;
+}
+
+static void af_open(void)
+{
+	static const uint16_t VALUE[AF_N] = { 0x0700, 0x7E2C, 0xB000u | GAIN_FULL, 0x9009, 0x31A9, 0xF50B };
+
+	for (unsigned i = 0; i < AF_N; i++) {
+		if (!s_af_saved)
+			s_af[i] = BK4819_ReadRegister(AF_REG[i]);
+		BK4819_WriteRegister(AF_REG[i], i ? VALUE[i] : (uint16_t)(s_af[0] | VALUE[0]));
+	}
+	s_af_saved = true;
+}
+
+/* The firmware's receiver arms the modem by itself (after each window, and when RADIO_Apply took the chip) and always
+ * with its own clock and window, so ours go in again after it. */
+static void chip_x2(void)
+{
+	uint16_t window = BK4819_ReadRegister(0x5D), r59;
+
+	if (!(BK4819_ReadRegister(0x58) & 1u))
+		return;
+	if ((window & WINDOW_LONG) == WINDOW_LONG && BK4819_ReadRegister(0x72) == CLOCK_X2) {
+		if (s_profile == RX_2400_X2 && (BK4819_ReadRegister(0x48) & 0x03FFu) != GAIN_FULL)
+			BK4819_WriteRegister(0x48, 0xB000u | GAIN_FULL);   /* the volume was set */
+		return;
+	}
+	if (s_profile == RX_2400_X2) {
+		BK4819_WriteRegister(0x70, 0);
+		BK4819_WriteRegister(0x58, 0x33C3);
+		af_open();
+	}
+	r59 = (uint16_t)(BK4819_ReadRegister(0x59) & 0x00FFu);
+	BK4819_WriteRegister(0x72, CLOCK_X2);
+	BK4819_WriteRegister(0x5D, (uint16_t)(window | WINDOW_LONG));
+	BK4819_WriteRegister(0x59, (uint16_t)(0x4000u | r59));   /* empty the FIFO, then receive */
+	BK4819_WriteRegister(0x59, (uint16_t)(0x1000u | r59));
+}
+
+/* A window can end in the middle of a packet, and the chip finds no new sync while a strong signal is on: an old one is
+ * started again while the channel is quiet. */
+static void window_tick(void)
+{
+	uint32_t now = SYSTEM_Ms();
+
+	if (RADIO_Carrier())
+		s_carrier_ms = now;
+	if (now - s_open_ms < WINDOW_MS || now - s_carrier_ms < QUIET_MS || RX_Busy())
+		return;
+	s_open_ms = now;
+	FSKRX_Start(0);
+}
+
+static void log_level(const char *what)
+{
+	char t[40], *o = t;
+
+	if (!s_raw)
+		return;
+	o = Put(PutInt(Put(o, what), (int)s_profile), " ");
+	o = Put(PutInt(o, (int)(SYSTEM_Ms() & 0xFFFFFFu)), " ");
+	o = Put(PutInt(o, (int)RADIO_Rssi() / 2 - 160), RADIO_Carrier() ? " open" : " shut");
+	MON_Event("x2", t);
+}
+
+static void log_words(const uint16_t *w, unsigned n)
+{
+	static const char HEX[] = "0123456789ABCDEF";
+	char t[2 + FSKRX_RAW * 4u + 1u], *o = Put(t, "w ");
+
+	while (n--) {
+		for (int s = 12; s >= 0; s -= 4)
+			*o++ = HEX[*w >> s & 15u];
+		w++;
+	}
+	*o = 0;
+	MON_Event("x2", t);
+}
+
+/* The firmware reads 4 words at each "almost full" interrupt. After a long gap between ticks (a screen redraw) more than
+ * that stay in the FIFO, the interrupt never comes again, and the firmware only starts over 400 ms later. Between packets
+ * starting over at once costs nothing; in one, only when the FIFO has overflowed anyway. */
+static void gap_tick(void)
+{
+	uint32_t now = SYSTEM_Ms(), gap = now - s_tick_ms;
+
+	s_tick_ms = now;
+	if (gap <= (RX_Busy() ? FIFO_MS : SLOW_MS))
+		return;
+	s_open_ms = now;
+	streams_reset();
+	log_level("gap");
+	FSKRX_Start(0);
+}
+
+static void words_tick(void)
+{
+	const FskRxStat_t *st = FSKRX_Stat();
+	uint16_t w[FSKRX_RAW];
+	unsigned n, fresh;
+
+	if (st->syncs != s_syncs) {
+		s_syncs = st->syncs;
+		s_open_ms = SYSTEM_Ms();
+		streams_reset();
+		log_level("sync");
+	}
+	fresh = (uint16_t)(st->words - s_words);
+	if (!fresh)
+		return;
+	s_words = st->words;
+	n = FSKRX_Raw(w);
+	if (s_raw)
+		log_words(w + (fresh < n ? n - fresh : 0u), fresh < n ? fresh : n);
+	/* More than one interrupt's worth: the firmware emptied the FIFO at the end of a window and read on. An empty FIFO
+	 * gives its last word again and again, and 1 of 3 such runs seen on an NRF looked like a preamble. */
+	if (fresh > FULL_WORDS) {
+		streams_reset();
+		return;
+	}
+	/* An NRFB gives the low byte first, its high bit first. No order can be told from the preamble: a flag is 16 samples,
+	 * a word, and looks like a flag in all of them. */
+	for (unsigned i = n - fresh; i < n; i++)
+		for (unsigned o = 0; o < ORDERS; o++)
+			for (unsigned k = 0; k < 16u; k++)
+				sample(&s_stream[o * 2u + (k & 1u)], w[i] >> (k ^ (o & 1u ? 0u : 7u) ^ (o & 2u ? 8u : 0u)) & 1u);
+}
+
+void RX_Open(RxFrame_t got)
+{
+	uint32_t len = 0;
+
+	s_stream = (Stream_t *)(void *)SCRATCH_Get(&len);
+	s_frame_cb = got;
+}
+
+void RX_Start(uint8_t profile)
+{
+	const FskRxStat_t *st = FSKRX_Stat();
+
+	RX_Stop();
+	if (profile != s_profile)
+		s_seen = s_good = 0;
+	s_profile = profile;
+	s_words = st->words;
+	s_syncs = st->syncs;
+	s_open_ms = s_tick_ms = SYSTEM_Ms();
+	streams_reset();
+	FSKRX_SetSync(x2() ? SYNC_X2 : 0, x2() ? SYNC_X2 : 0);
+	FSKRX_Start(profile == RX_2400);
+	if (x2())
+		chip_x2();
+	s_on = true;
+}
+
+void RX_Stop(void)
+{
+	s_on = false;
+	FSKRX_Stop();
+	FSKRX_SetSync(0, 0);                 /* kept by the system: the next app would get ours */
+	af_put_back();
+}
+
+void RX_Tick(void)
+{
+	const uint8_t *f;
+	unsigned n;
+
+	if (!s_on)
+		return;
+	n = FSKRX_Poll(&f);
+	if (!x2()) {
+		uint16_t syncs = FSKRX_Stat()->syncs;
+
+		s_seen = (uint16_t)(s_seen + (uint16_t)(syncs - s_syncs));
+		s_syncs = syncs;
+		if (n) {
+			s_good++;
+			s_frame_cb(f, n);
+		}
+		return;
+	}
+	gap_tick();
+	window_tick();
+	chip_x2();
+	words_tick();
+	if (SYSTEM_Ms() - s_level_ms >= LEVEL_MS) {
+		s_level_ms = SYSTEM_Ms();
+		log_level("level");
+	}
+}
+
+bool RX_Monitor(const char *a)
+{
+	if (a[0] == 's') {
+		char t[60], *o = Put(PutInt(Put(t, "@x2 mode "), (int)s_profile), " good ");
+
+		o = Put(PutInt(o, (int)RX_Good()), " seen ");
+		o = Put(PutInt(o, (int)RX_Seen()), " syncs ");
+		PutInt(o, FSKRX_Stat()->syncs);
+		MON_Line(t);
+		return true;
+	}
+	if (a[0] == 'r' && a[1] == 'a' && a[2] == 'w' && a[3] == ' ') {
+		s_raw = a[4] == '1';
+		return true;
+	}
+	return false;
+}
+
+bool RX_Busy(void) { return s_on && x2() && s_flag_ms && SYSTEM_Ms() - s_flag_ms < BUSY_MS; }
+
+unsigned RX_Seen(void) { return s_seen > s_good ? s_seen : s_good; }
+unsigned RX_Good(void) { return s_good; }
+//@file aprs_rx.h
+/* APRS X2: packets from the BK4819's FSK modem, decoded by the app itself (aprs_rx.c). */
+#ifndef APRS_RX_H
+#define APRS_RX_H
+
+#include <stdbool.h>
+#include <stdint.h>
+
+enum { RX_2200_X2, RX_2400_X2, RX_2200, RX_2400, RX_PROFILES };
+
+/* frame: without its FCS, valid only during the call */
+typedef void (*RxFrame_t)(const uint8_t *frame, unsigned len);
+
+/* Takes the scratch RAM, which ends any background app: only from the app's enter(), never from its background tick. */
+void RX_Open(RxFrame_t got);
+void RX_Start(uint8_t profile);
+/* Puts the audio registers back; the caller still has to RADIO_Apply() if it goes on receiving. */
+void RX_Stop(void);
+void RX_Tick(void);
+
+/* A transmission is coming in. The chip's FIFO holds 8 words, 53 ms at two samples a bit, so a screen redraw (about
+ * 80 ms) loses part of the packet. */
+bool RX_Busy(void);
+
+/* Transmissions whose preamble was recognised (the firmware's own profiles: sync words, mostly noise), and good frames. */
+unsigned RX_Seen(void);
+unsigned RX_Good(void);
+
+/* gMonApp, the cable's "!app ...": "stat", "raw 1" (what the modem gives, as "#x2" lines) and "raw 0". */
+bool RX_Monitor(const char *args);
+
+#endif
