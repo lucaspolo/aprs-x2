@@ -17,6 +17,9 @@ Ele tem outro nome, então pode ficar instalado junto com o original para compar
 - **Quatro ordens de bits ao mesmo tempo**, porque a ordem em que o chip entrega os dados só foi medida em rádios NRFB.
 - **Recepção retomada na hora** depois que a tela é redesenhada.
 - **Contador** `bons/reconhecidos` no canto superior direito e nível do sinal em `DBM` no rodapé.
+- **Tela sem pausas longas.** A lista redesenha só as linhas que mudaram, e espera o squelch fechar e o pacote terminar.
+  Até a 1.2, ela era redesenhada inteira a cada segundo, em cerca de 115 ms, mais do que a fila do modem aguenta
+  (53 ms com duas leituras por bit, 107 ms com uma). Os pacotes perdiam bits em todos os modos.
 
 ## Instalar
 

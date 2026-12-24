@@ -98,6 +98,11 @@ static Heard_t    s_heard[HEARD_N];
 static uint8_t    s_n, s_sel, s_view, s_row, s_mode;
 static bool       s_redraw, s_keyed;
 static uint8_t    s_drawn = 0xFF;        /* the view drawn last: another one needs the whole screen */
+/* A sum of each line of the list as drawn: a redraw of the list draws only the lines that changed. The whole list took
+ * about 115 ms on a radio, more than the modem's FIFO holds (53 ms at two samples a bit, 107 ms at one), and it came
+ * every second: packets lost their bits. */
+static uint16_t   s_sum[HEARD_N + 2u];
+static uint16_t   s_hold_ms;             /* how long a redraw has waited for a quiet channel */
 static char       s_say[22];
 static uint16_t   s_say_ms, s_stat_ms;
 static uint32_t   s_beacon_ms;           /* until the next timed beacon */
@@ -253,8 +258,24 @@ static void title(void)
 /* The list: how many were heard, then a row each: call, what it sent, how far (or how long ago).
  * The row UP/DOWN are on is filled. */
 #define LIST_Y(r)   ((uint8_t)(30u + 12u * (r)))
+#define SUM_TOP     0u
+#define SUM_ROW(r)  (1u + (r))
+#define SUM_BOTTOM  (HEARD_N + 1u)
 
-static void draw_list(void)
+/* True if line i of the list now shows something other than when it was last drawn, or all of it is to be drawn. */
+static bool changed(unsigned i, const char *t, uint16_t fg, uint16_t bg, bool all)
+{
+	uint16_t h = (uint16_t)(fg ^ bg << 3);
+
+	while (*t)
+		h = (uint16_t)((h << 5 | h >> 11) ^ (uint8_t)*t++);
+	if (!all && s_sum[i] == h)
+		return false;
+	s_sum[i] = h;
+	return true;
+}
+
+static void draw_list(bool all)
 {
 	char b[24], *o;
 
@@ -275,11 +296,13 @@ static void draw_list(void)
 			b[at++] = ' ';
 		put(b + 20u - n, v);
 	}
-	UI_PrintPadded(b, 4, 16, COLOR_RX, COLOR_BG, 20);
-	ST7735S_FillRect(0, 27, LCD_WIDTH, 1, COLOR_FAINT);
+	if (changed(SUM_TOP, b, COLOR_RX, COLOR_BG, all))
+		UI_PrintPadded(b, 4, 16, COLOR_RX, COLOR_BG, 20);
+	if (all)
+		ST7735S_FillRect(0, 27, LCD_WIDTH, 1, COLOR_FAINT);
 	for (unsigned r = 0; r < HEARD_N; r++) {
 		bool on = r < s_n && r == s_sel;
-		uint16_t bg = on ? COLOR_ACCENT : COLOR_BG;
+		uint16_t bg = on ? COLOR_ACCENT : COLOR_BG, fg;
 		const Heard_t *e = &s_heard[r];
 
 		for (o = b; o < b + 21; o++)
@@ -303,16 +326,17 @@ static void draw_list(void)
 			for (unsigned k = 0; k < n && k < 6u; k++)    /* at the right */
 				b[21u - n + k] = v[k];
 		}
+		fg = on ? COLOR_TEXT : r < s_n && for_me(&e->h) ? COLOR_WARN : COLOR_TEXT;
+		if (!changed(SUM_ROW(r), b, fg, bg, all))
+			continue;
 		ST7735S_FillRect(0, LIST_Y(r), LCD_WIDTH, 2, bg);
 		ST7735S_FillRect(0, (uint8_t)(LIST_Y(r) + 2u), 2, 9, bg);
-		UI_PrintPadded(b, 2, (uint8_t)(LIST_Y(r) + 2u),
-		               on ? COLOR_TEXT : r < s_n && for_me(&e->h) ? COLOR_WARN : COLOR_TEXT, bg, 21);
+		UI_PrintPadded(b, 2, (uint8_t)(LIST_Y(r) + 2u), fg, bg, 21);
 		ST7735S_FillRect(0, (uint8_t)(LIST_Y(r) + 9u), LCD_WIDTH, 2, bg);
 	}
-	if (unread()) {
+	if (unread())
 		put(APPS_PutInt(put(b, "2: "), (int)unread()), " NEW MESSAGE");
-		bottom(b);
-	} else {
+	else {
 		char v[12];
 		unsigned n = 0, at = 0;
 
@@ -325,8 +349,9 @@ static void draw_list(void)
 		while (at < 21u - n)
 			b[at++] = ' ';
 		put(b + 21u - n, v);
-		bottom(b);
 	}
+	if (changed(SUM_BOTTOM, s_say_ms ? s_say : b, s_say_ms ? COLOR_WARN : COLOR_DIM, COLOR_BG, all))
+		bottom(b);
 }
 
 static void text_rows(const char *t, unsigned r, uint16_t fg);
@@ -559,7 +584,7 @@ static void draw(bool full)
 		title();
 	}
 	if (s_view == V_LIST)
-		draw_list();
+		draw_list(full || s_drawn != V_LIST);   /* the list on the screen already: only what changed */
 	else if (s_view == V_DETAIL)
 		draw_detail();
 	else if (s_view == V_MSG || s_view == V_TYPE)
@@ -1309,8 +1334,14 @@ static AppsResult_t key(KEY_Code_t k)
 	return APPS_STAY;
 }
 
+/* A redraw waits while a station is on (squelch open) or a packet is coming in, but not longer than this: with the
+ * squelch open on noise the screen would never change. A key is drawn at once. */
+#define HOLD_MS 5000u
+
 static AppsResult_t tick(bool full)
 {
+	bool want, quiet;
+
 	RX_Tick();
 	if (s_say_ms && (s_say_ms = s_say_ms > APP_TICK_MS ? (uint16_t)(s_say_ms - APP_TICK_MS) : 0) == 0)
 		s_redraw = true;
@@ -1320,7 +1351,13 @@ static AppsResult_t tick(bool full)
 			s_redraw = true;
 	}
 	timers(s_view == V_LIST);
-	if (full || ((s_redraw || s_drawn != s_view) && (s_keyed || !RX_Busy()))) {
+	want = s_redraw || s_drawn != s_view;
+	quiet = !RX_Busy() && (!RADIO_Carrier() || s_hold_ms >= HOLD_MS);
+	if (!want || quiet)
+		s_hold_ms = 0;
+	else if (s_hold_ms < HOLD_MS)
+		s_hold_ms = (uint16_t)(s_hold_ms + APP_TICK_MS);
+	if (full || (want && (s_keyed || quiet))) {
 		s_keyed = false;
 		draw(full || (s_drawn != s_view && s_view <= V_DETAIL) || (s_drawn >= V_SET) != (s_view >= V_SET) || (s_drawn >= V_MSG) != (s_view >= V_MSG));   /* the title */
 		s_drawn = s_view;
@@ -1333,7 +1370,7 @@ USER_APP_RX("APRS X2", enter, key, tick, leave,
 	"UP/DN  PICK\nMENU  DETAILS\n1  SEND BEACON\n2  MESSAGES\n*  SETTINGS\n0  RX MODE\n3/5 = GOOD/HEARD\nEXIT  LEAVE\nIN SETTINGS:\nMENU  PICK OR KEEP\nUP/DN  CHANGE\n*  N/S OR E/W");
 
 /* from manifest.json */
-#define APP_VERSION "1.2"
+#define APP_VERSION "1.3"
 #define APP_TITLE "APRS X2"
 #define APP_CATEGORY "Digital"
 #define APP_ABOUT "The APRS app 1.6 with a receiver of its own: two samples a bit, both decoded, one wrong bit mended. Method by @jpontius (KD8IAY), 1200/2400 filters by @mjrsnyder. From github.com/MegaTheLEGEND/UV-5R-Mini-Apps."
