@@ -5,6 +5,12 @@
  * noise and its bit clock then runs free, so at 1200 its samples land anywhere in the bits. At 2400 one of every two
  * samples is near the middle of a bit: both streams are decoded, and the FCS says which one was right.
  *
+ * Some senders need more. With a Retevis on OpenGD77 a few metres away, every run of one tone two bits or longer came out
+ * one sample short (the other tone exact): each such run turns the phase over, and neither stream gets a frame through.
+ * Two more streams take the bits from how long each run of a tone lasts instead, an odd run rounded up for one tone and
+ * down for the other, one stream for each tone. They decoded that sender's frames bit for bit, and add nothing to the
+ * phase streams on clean direwolf recordings, where the phase streams do better.
+ *
  * RX_2400_X2 adds the modem mode and audio filters of Open-UV5R-Mini pull request 103 (@mjrsnyder), which decoded a
  * station on an NRF V0.27 where the 1200/2200 mode gave nothing. */
 #include "app/userapp.h"
@@ -21,7 +27,9 @@
 #define FRAME_MAX     332u
 #define FRAME_MIN     18u                /* two addresses, control, one byte, FCS */
 #define ORDERS        4u                 /* bit 0: low bit first, bit 1: high byte first */
-#define STREAMS       (ORDERS * 2u)
+#define KINDS         4u                 /* phase 0, phase 1, runs with tone 0 rounded up, runs with tone 1 up */
+#define STREAMS       (ORDERS * KINDS)
+#define RUN_BITS_MAX  8u                 /* a longer run is an abort anyway */
 #define LEVEL_MS      500u
 #define FLAG_BITS     7u                 /* of a flag's 8 bits, those stored before it is recognised */
 #define PREAMBLE      3u                 /* flags in a row: noise gives two of them about twice a minute */
@@ -40,6 +48,7 @@
 typedef struct {
 	uint16_t nb;                         /* bits since the last flag */
 	uint8_t  level, ones, flags;
+	uint8_t  run_level, run_n;           /* the run streams: the tone now and for how many samples */
 	bool     in, tail;                   /* tail: the flags now are those after a frame, not a preamble */
 	uint8_t  buf[FRAME_MAX];
 } Stream_t;
@@ -47,7 +56,7 @@ typedef struct {
 static const uint8_t AF_REG[] = { 0x2B, 0x43, 0x48, 0x54, 0x55, 0x75 };
 #define AF_N (sizeof AF_REG)
 
-static Stream_t *s_stream;               /* [STREAMS], in the scratch RAM: order * 2 + phase */
+static Stream_t *s_stream;               /* [STREAMS], in the scratch RAM: order * KINDS + kind */
 static RxFrame_t s_frame_cb;
 static uint16_t  s_af[AF_N];
 static uint16_t  s_words, s_syncs, s_last_fcs;
@@ -198,11 +207,33 @@ static void sample(Stream_t *s, unsigned level)
 	}
 }
 
+/* A run stream: a run of n samples of a tone is n / 2 bits, an odd n rounded up if the tone is `up`. */
+static void run_sample(Stream_t *s, unsigned level, unsigned up)
+{
+	unsigned bits;
+
+	if (level == s->run_level) {
+		if (s->run_n < 0xFFu)
+			s->run_n++;
+		return;
+	}
+	bits = (s->run_n + (s->run_level == up ? 1u : 0u)) >> 1;
+	if (s->run_n && !bits)
+		bits = 1;                        /* a single sample: still a change */
+	if (bits > RUN_BITS_MAX)
+		bits = RUN_BITS_MAX;
+	while (bits--)
+		sample(s, s->run_level);         /* the first is a change, the rest are not */
+	s->run_level = (uint8_t)level;
+	s->run_n = 1;
+}
+
 static void streams_reset(void)
 {
 	for (unsigned k = 0; k < STREAMS; k++) {
 		s_stream[k].in = s_stream[k].tail = false;
 		s_stream[k].ones = s_stream[k].flags = 0;
+		s_stream[k].run_n = 0;
 		s_stream[k].nb = 0;
 	}
 }
@@ -336,9 +367,17 @@ static void words_tick(void)
 	/* An NRFB gives the low byte first, its high bit first. No order can be told from the preamble: a flag is 16 samples,
 	 * a word, and looks like a flag in all of them. */
 	for (unsigned i = n - fresh; i < n; i++)
-		for (unsigned o = 0; o < ORDERS; o++)
-			for (unsigned k = 0; k < 16u; k++)
-				sample(&s_stream[o * 2u + (k & 1u)], w[i] >> (k ^ (o & 1u ? 0u : 7u) ^ (o & 2u ? 8u : 0u)) & 1u);
+		for (unsigned o = 0; o < ORDERS; o++) {
+			Stream_t *s = &s_stream[o * KINDS];
+
+			for (unsigned k = 0; k < 16u; k++) {
+				unsigned level = w[i] >> (k ^ (o & 1u ? 0u : 7u) ^ (o & 2u ? 8u : 0u)) & 1u;
+
+				sample(&s[k & 1u], level);
+				run_sample(&s[2], level, 0);
+				run_sample(&s[3], level, 1);
+			}
+		}
 }
 
 void RX_Open(RxFrame_t got)

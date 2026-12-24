@@ -1,7 +1,7 @@
 {
   "name": "APRS X2",
   "title": "APRS X2",
-  "version": "1.3",
+  "version": "1.4",
   "category": "Digital",
   "description": "The APRS app 1.6 with a receiver of its own: two samples a bit, both decoded, one wrong bit mended. Method by @jpontius (KD8IAY), 1200/2400 filters by @mjrsnyder. From github.com/MegaTheLEGEND/UV-5R-Mini-Apps.",
   "system": "1.0.26",

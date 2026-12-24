@@ -14,6 +14,9 @@ Ele tem outro nome, então pode ficar instalado junto com o original para compar
 - **Duas leituras por bit.** O modem do chip BK4819 não acompanha o ritmo dos bits, então uma leitura só cai muitas vezes na borda
   entre dois bits. O app lê o dobro de vezes, decodifica as duas sequências e fica com a que passa na verificação (FCS).
 - **Correção de um bit errado**, aceita só se o resultado ainda parecer um pacote APRS.
+- **Pela duração de cada tom, também.** Com alguns transmissores, cada trecho de um tom com 2 bits ou mais sai do modem uma
+  leitura mais curto, e isso tira as duas sequências de leitura do passo. Outras duas sequências contam os bits pela
+  duração de cada trecho, arredondando para cima um tom numa e o outro tom na outra.
 - **Quatro ordens de bits ao mesmo tempo**, porque a ordem em que o chip entrega os dados só foi medida em rádios NRFB.
 - **Recepção retomada na hora** depois que a tela é redesenhada.
 - **Contador** `bons/reconhecidos` no canto superior direito e nível do sinal em `DBM` no rodapé.
@@ -59,9 +62,10 @@ A tecla `0` troca o modo de recepção e zera o contador:
 | --- | --- |
 | Rádio NRF, sem o cabo | 2 pacotes bons de 5 reconhecidos |
 | UV-5R Mini, Retevis a poucos metros (-63 a -66 dBm), versão 1.3 | `1200/2200`: 1 de 3. `1200/2200 X2`: 0 de 4 |
+| As gravações desses testes no PC, com a versão 1.4 | 2 pacotes no `1200/2200 X2`, que a 1.3 não pegou |
 | O mesmo, versão 1.2 | 0 de 5 nos dois modos: a tela travava a recepção |
 | Simulação no PC, sinal limpo | 100 de 100 no `1200/2200 X2` |
-| Simulação no PC, 10 dB de sinal/ruído | 91 de 100 no `1200/2200 X2` |
+| Simulação no PC, 10 dB de sinal/ruído | 93 de 100 no `1200/2200 X2` |
 | Simulação, 30 minutos só de ruído | Nenhum pacote falso |
 
 A simulação é um modelo do modem, não o chip real. Se você testar no seu rádio, abra uma issue com o modelo (NRF ou NRFB), o modo e
@@ -71,9 +75,8 @@ o contador.
 
 - Com sinal muito fraco, a correção de bits pode, raramente, aceitar um pacote com caracteres trocados.
 - O modo `1200/2400 X2` ainda não foi testado no ar.
-- Os sinais do Retevis saem do modem com as trocas de tom fora do lugar (meio bit para cada lado) e, às vezes, sem um tom
-  curto. O preâmbulo chega perfeito, mas os dados não passam no FCS em nenhuma das duas fases. O mesmo transmissor
-  também perde a maioria dos pacotes no receptor do firmware.
+- Em 3 de 4 transmissões do Retevis, o modem entregou lixo desde o começo do pacote, sem nenhuma flag, depois dos 2 s de
+  portadora sem tom que esse rádio manda antes. Nenhum decodificador recupera esses.
 
 ## Desenvolver
 
