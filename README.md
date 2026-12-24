@@ -58,6 +58,8 @@ A tecla `0` troca o modo de recepção e zera o contador:
 | Onde | Resultado |
 | --- | --- |
 | Rádio NRF, sem o cabo | 2 pacotes bons de 5 reconhecidos |
+| UV-5R Mini, Retevis a poucos metros (-63 a -66 dBm), versão 1.3 | `1200/2200`: 1 de 3. `1200/2200 X2`: 0 de 4 |
+| O mesmo, versão 1.2 | 0 de 5 nos dois modos: a tela travava a recepção |
 | Simulação no PC, sinal limpo | 100 de 100 no `1200/2200 X2` |
 | Simulação no PC, 10 dB de sinal/ruído | 91 de 100 no `1200/2200 X2` |
 | Simulação, 30 minutos só de ruído | Nenhum pacote falso |
@@ -69,6 +71,9 @@ o contador.
 
 - Com sinal muito fraco, a correção de bits pode, raramente, aceitar um pacote com caracteres trocados.
 - O modo `1200/2400 X2` ainda não foi testado no ar.
+- Os sinais do Retevis saem do modem com as trocas de tom fora do lugar (meio bit para cada lado) e, às vezes, sem um tom
+  curto. O preâmbulo chega perfeito, mas os dados não passam no FCS em nenhuma das duas fases. O mesmo transmissor
+  também perde a maioria dos pacotes no receptor do firmware.
 
 ## Desenvolver
 
